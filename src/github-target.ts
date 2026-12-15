@@ -6,6 +6,17 @@ export interface RunnerTarget {
   name: string;
 }
 
+export function isOrganizationUrl(url: string | null): boolean {
+  try { return parseRunnerTarget(url ?? "").kind === "organization"; }
+  catch { return false; }
+}
+
+export function runnerGroupName(value: string): string {
+  const name = value.trim();
+  if (!name || name.startsWith("--") || /[\x00-\x1f\x7f]/.test(name)) throw new Error("请输入有效的 Runner 分组名称");
+  return name;
+}
+
 export function parseRunnerTarget(value: string): RunnerTarget {
   let url: URL;
   try {

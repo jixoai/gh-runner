@@ -5,6 +5,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RunnerPackagePicker } from "./runner-package-picker";
+import { ManualGroupField, RunnerGroupPicker } from "./runner-group-picker";
+import type { RegistrationGroup } from "../../types.ts";
 import { store, type SummaryPush } from "@/lib/host";
 import { useTicker } from "@/lib/hooks";
 import { nextRunner, registrationError, runnerPaths, type RunnerDraft } from "@/lib/registration-form";
@@ -23,6 +25,7 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
   const [runners, setRunners] = useState<RunnerDraft[]>(() => [nextRunner(base, summary?.instances.map((instance) => instance.name) ?? [], 1)]);
   const nextKey = useRef(2);
   const [method, setMethod] = useState<"github" | "token">("github");
+  const [group, setGroup] = useState<RegistrationGroup>();
   const [clientId, setClientId] = useState(defaults?.clientId ?? "");
   const [token, setToken] = useState("");
   const [packagePath, setPackagePath] = useState(() => summary?.download && ["running", "paused", "cancelling"].includes(summary.download.status) ? "" : summary?.packages.find((pkg) => pkg.compatible)?.path ?? "");
@@ -36,7 +39,8 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
   const authorization = stage === "progress" && !pending ? summary?.authorization : null;
   const batch = stage === "progress" && !pending && requestId === summary?.registrationBatch?.requestId ? summary.registrationBatch : null;
   const waiting = authorization?.status === "waiting";
-  const cancellable = busy && authorization && ["requesting", "waiting", "exchanging"].includes(authorization.status);
+  const selection = authorization?.selection;
+  const cancellable = busy && authorization && ["requesting", "waiting", "exchanging", "selecting"].includes(authorization.status);
   const packages = summary?.packages ?? [];
   const selectedPkg = packages.find((pkg) => pkg.path === packagePath && pkg.compatible)?.path ?? "";
   const download = summary?.download;
@@ -45,6 +49,9 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
   const finished = stage === "progress" && !busy;
   let target: ReturnType<typeof parseRunnerTarget> | null = null;
   try { target = parseRunnerTarget(targetUrl); } catch {}
+  const chooseGroup = method === "github" && target?.kind === "organization";
+  const steps = chooseGroup ? ["配置实例", "授权", "分组与注册", "完成"] : ["配置实例", method === "github" ? "授权与注册" : "注册", "完成"];
+  const step = stage === "configure" ? 0 : finished ? steps.length - 1 : chooseGroup && (selection || authorization?.status === "registering") ? 2 : 1;
 
   useEffect(() => {
     if (pending && requestId === summary?.registrationBatch?.requestId) setPending(false);
@@ -75,6 +82,7 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
     store.send({
       type: "register-batch", requestId: batchId, method, clientId: clientId.trim(), token: token.trim(),
       targetUrl: target!.url, packagePath: selectedPkg,
+      group: method === "token" && target?.kind === "organization" ? group : undefined,
       runners: runners.map((runner) => ({ ...runnerPaths(root, runner), name: runner.name.trim(), labels: labels.trim() })),
     });
     setToken("");
@@ -96,18 +104,18 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
     <Dialog open={open} onOpenChange={(value) => { if (!busy) onOpenChange(value); }}>
       <DialogContent showCloseButton={!busy} onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }} onInteractOutside={(event) => { if (busy) event.preventDefault(); }} className="flex max-h-[calc(100dvh-24px)] w-[calc(100%-24px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[640px]">
         <DialogHeader className="px-6 pt-5 text-left">
-          <DialogTitle>{stage === "configure" ? "添加 runner" : finished ? "创建结果" : waiting ? "在手机上确认授权" : "正在创建 runner"}</DialogTitle>
+          <DialogTitle>{stage === "configure" ? "添加 runner" : finished ? "创建结果" : selection ? "选择 Runner 分组" : waiting ? "在手机上确认授权" : "正在创建 runner"}</DialogTitle>
           <DialogDescription>{stage === "configure" ? "同一组织或仓库的多个 runner，只需一次授权。" : "工具不保存账号访问 Token，也不会修改现有 gh 登录。"}</DialogDescription>
         </DialogHeader>
-        <ol aria-label="创建步骤" className="mx-6 mt-4 flex gap-4 border-b border-border pb-3 text-xs text-muted-foreground">
-          {["配置实例", "授权与创建", "完成"].map((label, index) => <li key={label} aria-current={(stage === "configure" ? 0 : finished ? 2 : 1) === index ? "step" : undefined} className="flex items-center gap-1.5 aria-[current=step]:font-semibold aria-[current=step]:text-foreground"><span className="tabular-nums">{index + 1}</span>{label}</li>)}
+        <ol aria-label="创建步骤" className="mx-6 mt-4 flex flex-wrap gap-3 border-b border-border pb-3 text-xs text-muted-foreground">
+          {steps.map((label, index) => <li key={label} aria-current={step === index ? "step" : undefined} className="flex items-center gap-1.5 aria-[current=step]:font-semibold aria-[current=step]:text-foreground"><span className="tabular-nums">{index + 1}</span>{label}</li>)}
         </ol>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
           {stage === "configure" ? (
             <div className="space-y-6">
               {store.demo && <p className="text-xs text-warn">浏览器演示：不会请求 GitHub 或创建真实 runner。</p>}
-              <Field id={`${id}-target`} label="GitHub 组织或仓库" hint="填写完整地址；这一批实例将注册到同一目标。">
-                <Input id={`${id}-target`} value={targetUrl} onChange={(event) => setTargetUrl(event.target.value)} placeholder="https://github.com/你的组织" autoComplete="off" spellCheck={false} />
+              <Field id={`${id}-target`} label="GitHub 组织或仓库" hint={method === "token" ? "地址必须与签发注册 Token 的组织或仓库一致。" : chooseGroup ? "授权后可选择该组织的已有分组或新建分组。" : "填写完整地址；这一批实例将注册到同一目标。"}>
+                <Input id={`${id}-target`} value={targetUrl} onChange={(event) => { setTargetUrl(event.target.value); setGroup(undefined); setToken(""); }} placeholder="https://github.com/你的组织" autoComplete="off" spellCheck={false} />
               </Field>
               <RunnerPackagePicker summary={summary} value={selectedPkg} onValueChange={setPackagePath} />
               <section aria-labelledby={`${id}-instances`}>
@@ -146,17 +154,19 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
               <section aria-labelledby={`${id}-method`}>
                 <h3 id={`${id}-method`} className="mb-3 text-sm font-semibold">授权方式</h3>
                 <div className="flex flex-wrap gap-x-5 gap-y-3 text-sm">
-                  <label className="flex cursor-pointer items-center gap-2"><input type="radio" name={`${id}-method`} checked={method === "github"} onChange={() => { setMethod("github"); setToken(""); }} className="size-4 accent-primary" />手机 / 浏览器授权</label>
-                  <label className="flex cursor-pointer items-center gap-2"><input type="radio" name={`${id}-method`} checked={method === "token"} onChange={() => setMethod("token")} className="size-4 accent-primary" />已有注册 Token</label>
+                  <label className="flex cursor-pointer items-center gap-2"><input type="radio" name={`${id}-method`} checked={method === "github"} onChange={() => { setMethod("github"); setToken(""); setGroup(undefined); }} className="size-4 accent-primary" />手机 / 浏览器授权</label>
+                  <label className="flex cursor-pointer items-center gap-2"><input type="radio" name={`${id}-method`} checked={method === "token"} onChange={() => { setMethod("token"); setGroup(undefined); }} className="size-4 accent-primary" />已有注册 Token</label>
                 </div>
                 {method === "github" ? <div className="mt-3 space-y-3">
-                  <p className="text-xs leading-relaxed text-muted-foreground">下一步显示二维码和验证码。手机确认后自动创建全部实例，不需要复制 Token；不保证出现 GitHub App 推送。</p>
                   <details open={!defaults?.clientId} className="text-xs text-muted-foreground">
                     <summary className="cursor-pointer rounded py-1 focus-visible:outline-2 focus-visible:outline-ring">GitHub App 配置{!defaults?.clientId ? " · 尚未预配置" : ""}</summary>
                     <div className="mt-2"><Field id={`${id}-client`} label="GitHub App Client ID" hint="由工具维护者提供，不是 PAT。只用于本次会话。"><Input id={`${id}-client`} value={clientId} onChange={(event) => setClientId(event.target.value)} placeholder="例如 Iv23…" autoComplete="off" spellCheck={false} /></Field></div>
                   </details>
                   <p className="text-xs leading-relaxed text-muted-foreground">{target?.kind === "repository" ? "仓库级注册需要 App 的 Administration: write 权限及你的仓库管理权限。" : "组织级注册需要 App 的 Self-hosted runners: write 权限及你的组织管理权限。"}App 需预先安装到目标；GitHub 授权页会显示实际权限，请核对后确认。</p>
-                </div> : <div className="mt-3"><Field id={`${id}-token`} label="Runner 注册 Token" hint="从目标的 Actions → Runners → New runner 页面获取，有效期 1 小时；不要填写 PAT。"><div className="flex gap-2"><Input id={`${id}-token`} type="password" value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" className="min-w-0 flex-1" /><Button variant="outline" disabled={!target} onClick={() => target && store.send({ type: "open-url", url: target.settingsUrl })}><ExternalLink className="size-4" />获取</Button></div></Field></div>}
+                </div> : <div className="mt-3 space-y-3">
+                  <Field id={`${id}-token`} label="Runner 注册 Token" hint="从目标的 Actions → Runners → New runner 页面获取，有效期 1 小时；不要填写 PAT。"><div className="flex gap-2"><Input id={`${id}-token`} type="password" value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" className="min-w-0 flex-1" /><Button variant="outline" disabled={!target} onClick={() => target && store.send({ type: "open-url", url: target.settingsUrl })}><ExternalLink className="size-4" />获取</Button></div></Field>
+                  {target?.kind === "organization" && <ManualGroupField group={group} onChange={setGroup} />}
+                </div>}
               </section>
               <p className="flex items-start gap-2 border-t border-border pt-4 text-xs leading-relaxed text-muted-foreground"><ShieldCheck className="mt-0.5 size-4 shrink-0" />临时凭据仅用于本批注册，不写配置或日志。完成后清理本机凭据；GitHub 上的应用授权仍保留。</p>
             </div>
@@ -164,7 +174,8 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
             <div className="space-y-5">
               {waiting && authorization.userCode && <DeviceAuthorization code={authorization.userCode} uri={authorization.verificationUri!} expiresAt={authorization.expiresAt!} />}
               {waiting && store.demo && <Button variant="secondary" onClick={() => void import("../demo").then(({ demoHost }) => demoHost.authorize())}>模拟手机已确认（演示）</Button>}
-              {busy && !waiting && <div role="status" className="flex items-center gap-3 py-3"><Loader2 className="size-5 shrink-0 animate-spin text-primary motion-reduce:animate-none" /><p className="text-sm">{authorization?.message ?? "检查配置，准备创建…"}</p></div>}
+              {selection && <RunnerGroupPicker key={selection.selectionId} selection={selection} />}
+              {busy && !waiting && !selection && <div role="status" className="flex items-center gap-3 py-3"><Loader2 className="size-5 shrink-0 animate-spin text-primary motion-reduce:animate-none" /><p className="text-sm">{authorization?.message ?? "检查配置，准备创建…"}</p></div>}
               {!busy && summary?.task.status === "error" && <p role="alert" className="break-words text-sm text-bad">{summary.task.message}</p>}
               {finished && completed > 0 && <div className="flex items-start gap-3"><CheckCircle2 className="mt-0.5 size-5 shrink-0 text-ok" /><div><p className="font-semibold">{completed} 个 runner 已注册</p><p className="mt-1 text-xs text-muted-foreground">可在实例列表查看连接状态、作业和日志。</p></div></div>}
               {finished && !batch && summary?.task.status === "ok" && <p role="status" className="text-sm text-ok">{summary.task.message}</p>}
@@ -173,7 +184,7 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
                 <div className="min-w-0"><p className="break-all text-sm font-medium">{item.name}</p><p className={`mt-1 break-words text-xs ${item.status === "error" ? "text-bad" : "text-muted-foreground"}`}>{item.message}</p></div>
               </li>)}</ul>}
               {finished && batch?.credentialsCleared && <p role="status" className="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-ok" />本机临时凭据已清理；仅保留已注册 runner 的运行凭据。GitHub 上的应用授权未撤销。</p>}
-              {finished && batch?.items.some((item) => item.status === "error") && <p className="text-xs leading-relaxed text-muted-foreground">成功项不会重复创建。失败项如已解包，请换一个空目录后重试；已有 .runner 的目录可直接导入。</p>}
+              {finished && batch?.items.some((item) => item.status === "error") && <p className="text-xs leading-relaxed text-muted-foreground">成功项不会重复创建。已清理的失败项可在原目录重试；已创建的 GitHub 分组会保留。</p>}
             </div>
           )}
         </div>
@@ -183,7 +194,7 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
             <Button variant="ghost" onClick={() => onOpenChange(false)}>取消</Button>
             <Button disabled={downloading || busy || !selectedPkg} onClick={submit}>{method === "github" ? "继续：手机授权" : `创建 ${runners.length} 个 runner`}</Button>
           </> : busy ? <>
-            <span className="text-xs text-muted-foreground">{waiting ? "完成授权后自动继续，无需点击下一步" : "创建期间请勿退出应用"}</span>
+            <span className="text-xs text-muted-foreground">{selection ? "本批实例将加入同一分组" : waiting ? chooseGroup ? "授权后选择 Runner 分组" : "授权后自动注册" : "创建期间请勿退出应用"}</span>
             {cancellable && <Button variant="outline" onClick={() => store.send({ type: "cancel-authorization" })}>取消授权</Button>}
           </> : <>
             {completed === runners.length ? <Button variant="outline" onClick={addAnotherBatch}><Plus className="size-4" />再添加一批</Button> : <Button variant="outline" onClick={editFailed}><ArrowLeft className="size-4" />{completed ? "编辑失败项" : "返回修改"}</Button>}

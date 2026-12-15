@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { parseRunnerTarget } from "./github-target.ts";
+import { applyRunnerGroup, type GroupAction } from "./github-groups.ts";
 import { createPackageTransport } from "./package-network.ts";
 
 declare const __GITHUB_APP_CLIENT_ID__: string;
@@ -24,6 +25,7 @@ interface AuthorizationOptions {
   onAuthorized: () => void;
   count: number;
   purpose?: "register" | "remove";
+  group?: GroupAction;
 }
 
 type Json = Record<string, unknown>;
@@ -43,7 +45,8 @@ export async function authorizeRunners(
   options: AuthorizationOptions,
   request?: typeof fetch,
 ): Promise<string[]> {
-  parseRunnerTarget(options.targetUrl);
+  const target = parseRunnerTarget(options.targetUrl);
+  if (options.group && (target.kind !== "organization" || options.purpose === "remove")) throw new Error("只有组织级 runner 支持分组");
   if (!Number.isInteger(options.count) || options.count < 1 || options.count > 10) throw new Error("每批可创建 1–10 个 runner");
   if (!options.clientId.trim()) throw new Error("尚未配置 GitHub App Client ID，请联系应用维护者或使用手动 Token");
   let transport: Awaited<ReturnType<typeof createPackageTransport>> | undefined;
@@ -75,7 +78,7 @@ async function authorizeWithRequest(
         signal: AbortSignal.any([activeSignal, timeout]),
         redirect: "error",
       });
-      const data = await readJson(response);
+      const data = response.status === 204 ? {} : await readJson(response);
       return { response, data };
     } catch (error) {
       if (signal.aborted) throw new Error("授权已取消，本机临时凭据已清理");
@@ -124,7 +127,7 @@ async function authorizeWithRequest(
         interval += 5;
         continue;
       }
-      if (result.error === "access_denied") throw new Error("你已拒绝授权；未创建新 runner，可以重新尝试");
+      if (result.error === "access_denied") throw new Error("你已拒绝授权；未执行操作，可以重新尝试");
       if (result.error === "expired_token") throw new Error("验证码已过期，请重新发起授权");
       if (!response.ok || result.error || typeof result.access_token !== "string" || !result.access_token) {
         throw new Error("GitHub 授权失败，请检查应用配置后重试");
@@ -135,7 +138,26 @@ async function authorizeWithRequest(
     }
     signal.throwIfAborted();
     onAuthorized();
+    if (options.group) {
+      await applyRunnerGroup(target.name, options.group, async (path, stage, method = "GET", body) => {
+        signal.throwIfAborted();
+        const { response, data } = await requestJson(`https://api.github.com${path}`, {
+          method,
+          headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+          body: body ? JSON.stringify(body) : undefined,
+        }, stage);
+        if (!response.ok) {
+          const hint = path.startsWith("/repos/") ? "请检查仓库名及 GitHub App 的仓库访问权限"
+            : response.status === 422 ? "请检查分组名称、访问范围和仓库设置"
+            : "请检查组织套餐、管理权限和 GitHub App 的 Self-hosted runners: write 权限";
+          throw new Error(`${stage}失败（HTTP ${response.status}），${hint}`);
+        }
+        return data;
+      });
+      if (options.group.move) return [];
+    }
     for (let index = 0; index < options.count; index += 1) {
+      signal.throwIfAborted();
       const apiPath = removing ? target.apiPath.replace(/registration-token$/, "remove-token") : target.apiPath;
       const { response, data: registration } = await requestJson(`https://api.github.com${apiPath}`, {
         method: "POST",
@@ -160,7 +182,7 @@ async function authorizeWithRequest(
   } catch (error) {
     tokens.fill("");
     if (signal.aborted) throw new Error("授权已取消，本机临时凭据已清理");
-    if (Date.now() >= expiresAt) throw new Error("验证码已过期，请重新发起授权");
+    if (!accessToken && Date.now() >= expiresAt) throw new Error("验证码已过期，请重新发起授权");
     throw error;
   } finally {
     accessToken = "";

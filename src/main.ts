@@ -169,7 +169,7 @@ async function runSmoke(uiHost: import("./window.ts").UiHost, shutdown: () => Pr
 
 async function main(): Promise<void> {
   const mode = process.argv[2] ?? "";
-  const cliCommands = new Set(["cli", "help", "--help", "-h", "list", "ls", "register", "start", "stop", "remove", "unregister", "autostart"]);
+  const cliCommands = new Set(["cli", "help", "--help", "-h", "list", "ls", "register", "start", "stop", "remove", "unregister", "autostart", "group"]);
   if ((process.platform === "linux" && !["--dry-run", "--smoke", "--probe"].includes(mode)) || cliCommands.has(mode)) {
     const { runCli } = await import("./cli.ts");
     const args = mode === "cli" ? process.argv.slice(3) : process.argv.slice(2);

@@ -74,7 +74,7 @@ describe("registerRunner 流水线", () => {
         token: "TESTTOKEN123",
         labels: "self-hosted,macOS,ARM64",
         orgUrl: "https://github.com/jixoai",
-        workFolder: "/tmp/pkg-work",
+        workFolder: join(work, "pkg-work"),
         packagePath: pkgPath,
       },
       [],
@@ -98,10 +98,93 @@ describe("registerRunner 流水线", () => {
     expect(lines.join("\n")).not.toContain("TESTTOKEN123");
     expect(lines.join("\n")).toContain("[已隐藏]");
     expect(args).toContain("--work");
-    expect(args).toContain("/tmp/pkg-work");
+    expect(args).toContain(join(work, "pkg-work"));
+    expect(args).not.toContain("--runnergroup");
 
     expect(lines.some((l) => l.includes("✔ 注册成功"))).toBe(true);
   }, 30_000);
+
+  const registration = () => ({
+    dir: join(work, "new", "instance"), workFolder: join(work, "new", "work"),
+    name: "new", token: "TESTTOKEN", labels: "", packagePath: pkgPath, orgUrl: "https://github.com/acme",
+  });
+
+  async function configure(script: string) {
+    const staging = join(work, "staging", "actions-runner");
+    await writeFile(join(staging, "config.sh"), `#!/bin/bash\n${script}\n`);
+    await exec("tar", ["-czf", pkgPath, "-C", staging, "."]);
+  }
+
+  it("仅提供手动 Token 而没有目标时，不使用预设组织或创建目录", async () => {
+    const result = await registerRunner({ ...registration(), orgUrl: "" }, [], onProgress);
+    expect(result.error).toContain("组织或仓库地址");
+    expect(await readdir(work)).not.toContain("new");
+  });
+
+  it("组织分组按单个参数传入，仓库级注册拒绝分组", async () => {
+    const req = { ...registration(), runnerGroup: "  Build Team  " };
+    await configure(`printf '%s\\n' "$@" > args\necho '{"agentId":42,"agentName":"new"}' > .runner`);
+    const bad = await registerRunner({ ...req, orgUrl: `${req.orgUrl}/repo` }, [], onProgress);
+    expect(bad.error).toContain("组织级");
+    expect((await registerRunner(req, [], onProgress)).ok).toBe(true);
+    expect(await readFile(join(req.dir, "args"), "utf8")).toContain("--runnergroup\nBuild Team\n");
+  });
+
+  it.each(["exit 1", "exit 0", "echo '{' > .runner", "echo '{}' > .runner"])("注册未完成时清理本次安装、工作目录和空父目录：%s", async (script) => {
+    const req = registration();
+    await configure(`touch .credentials\nwhile [[ $# -gt 0 ]]; do if [[ $1 == --work ]]; then touch "$2/temp"; fi; shift; done\n${script}`);
+    const result = await registerRunner(req, [], onProgress);
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("已清理") });
+    expect(await readdir(work)).not.toContain("new");
+    expect(await readdir(work)).toContain(assetNameFor("2.338.1"));
+  });
+
+  it("解包失败也能在原目录重试", async () => {
+    await writeFile(pkgPath, "corrupt");
+    expect((await registerRunner(registration(), [], onProgress)).ok).toBe(false);
+    expect(await readdir(work)).not.toContain("new");
+    await configure(`echo '{"agentId":42,"agentName":"new"}' > .runner`);
+    expect((await registerRunner(registration(), [], onProgress)).ok).toBe(true);
+  });
+
+  it("目录被替换时保留新目录并同时报告注册和清理失败", async () => {
+    const req = registration();
+    await configure('mv "$PWD" "$PWD-old"\nmkdir "$PWD"\necho keep > "$PWD/user-file"\nexit 7');
+    const result = await registerRunner(req, [], onProgress);
+    expect(result.error).toContain("退出码 7");
+    expect(result.error).toContain("目录已被替换");
+    expect(await readFile(join(req.dir, "user-file"), "utf8")).toBe("keep\n");
+    expect(await readdir(join(work, "new"))).not.toContain("work");
+  });
+
+  it("保留原空目录、.DS_Store 和已有 Work 文件", async () => {
+    const req = { ...registration(), dir: targetDir };
+    await mkdir(req.workFolder, { recursive: true });
+    await writeFile(join(req.workFolder, "user-file"), "keep");
+    await writeFile(join(targetDir, ".DS_Store"), "metadata");
+    await configure("exit 1");
+    expect((await registerRunner(req, [], onProgress)).ok).toBe(false);
+    expect(await readdir(targetDir)).toEqual([".DS_Store"]);
+    expect(await readFile(join(req.workFolder, "user-file"), "utf8")).toBe("keep");
+  });
+
+  it("重新注册失败不会清理原安装和工作目录", async () => {
+    const req = { ...registration(), dir: targetDir, reusePackage: true };
+    await writeFile(join(req.dir, "config.sh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    await mkdir(req.workFolder, { recursive: true });
+    await writeFile(join(req.workFolder, "keep"), "keep");
+    expect((await registerRunner(req, [], onProgress)).ok).toBe(false);
+    expect(await readdir(req.dir)).toContain("config.sh");
+    expect(await readdir(req.workFolder)).toEqual(["keep"]);
+  });
+
+  it("全新注册时不接入或清理授权期间出现的实例", async () => {
+    const meta = JSON.stringify({ agentId: 100, agentName: "other" });
+    await writeFile(join(targetDir, ".runner"), meta);
+    const result = await registerRunner({ ...registration(), dir: targetDir, requireNew: true }, [], onProgress);
+    expect(result.error).toContain("其他进程注册");
+    expect(await readFile(join(targetDir, ".runner"), "utf8")).toBe(meta);
+  });
 
   it("非空目录直接拒绝", async () => {
     await writeFile(join(targetDir, "some-file"), "x");

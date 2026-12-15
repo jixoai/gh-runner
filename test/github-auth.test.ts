@@ -3,6 +3,7 @@ import { authorizeRunners, githubClientId } from "../src/github-auth.ts";
 import { parseRunnerTarget } from "../src/github-target.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPackageTransport } from "../src/package-network.ts";
+import type { GroupChoice, RunnerGroup } from "../src/types.ts";
 
 vi.mock("node:timers/promises", () => ({ setTimeout: vi.fn(async () => {}) }));
 vi.mock("../src/package-network.ts", () => ({ createPackageTransport: vi.fn() }));
@@ -158,6 +159,86 @@ describe("GitHub Device Flow", () => {
   it("请求失败不会把 GitHub 返回的敏感错误描述传播到界面", async () => {
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(json({ error: "incorrect_client_credentials", error_description: "SECRET" }, 400));
     await expect(authorizeRunners(options(), request)).rejects.toThrow("启用 Device Flow");
+  });
+});
+
+describe("组织 Runner 分组", () => {
+  const raw = { id: 9, name: "Default", default: true, visibility: "private", inherited: false, allows_public_repositories: false };
+  const listed = { id: 9, name: "Default", isDefault: true, visibility: "private", allowsPublic: false };
+  const group = (choice: GroupChoice) => ({ choose: vi.fn(async (_groups: RunnerGroup[]) => choice), onApplied: vi.fn() });
+  const authorized = () => vi.fn<typeof fetch>().mockResolvedValueOnce(codeResponse()).mockResolvedValueOnce(json({ access_token: "PRIVATE_ACCESS" }));
+  const list = () => authorized().mockResolvedValueOnce(json({ runner_groups: [raw, { ...raw, id: 10, inherited: true }] }));
+  const base = "https://api.github.com/orgs/acme/actions/runner-groups";
+
+  it("授权后无权读取分组时不申请注册 Token，也不自动选用默认组", async () => {
+    const request = authorized().mockResolvedValueOnce(json({ message: "SECRET" }, 403));
+    const picker = group({ id: 9 });
+    await expect(authorizeRunners({ ...options(), group: picker }, request)).rejects.toThrow(/获取 Runner 分组失败.*Self-hosted runners: write/);
+    expect(picker.choose).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("一次授权选择组织已有组，不向选择器暴露访问凭据或继承组", async () => {
+    const picker = group({ id: 9 });
+    const request = list().mockResolvedValueOnce(json({ token: "REG_1" })).mockResolvedValueOnce(json({ token: "REG_2" }));
+    expect(await authorizeRunners({ ...options(), group: picker, count: 2 }, request)).toEqual(["REG_1", "REG_2"]);
+    expect(request.mock.calls[2]?.[0]).toBe(`${base}?per_page=100&page=1`);
+    expect(picker.choose).toHaveBeenCalledWith([listed]);
+    expect(picker.onApplied).toHaveBeenCalledWith(listed);
+    expect(request).toHaveBeenCalledTimes(5);
+  });
+
+  it("分页获取，切换只 PUT 指定实例并处理无响应体的 204，不申请注册 Token", async () => {
+    const picker = group({ id: 9 });
+    const move = { agentId: 42, checkIdentity: vi.fn(async () => {}) };
+    const request = authorized().mockResolvedValueOnce(json({ runner_groups: Array(100).fill({ ...raw, inherited: true }), total_count: 101 }))
+      .mockResolvedValueOnce(json({ runner_groups: [raw], total_count: 101 })).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await authorizeRunners({ ...options(), group: { ...picker, move } }, request)).toEqual([]);
+    expect(request.mock.calls[3]?.[0]).toBe(`${base}?per_page=100&page=2`);
+    expect(request).toHaveBeenLastCalledWith(`${base}/9/runners/42`, expect.objectContaining({ method: "PUT", body: undefined }));
+    expect(request).toHaveBeenCalledTimes(5);
+    expect(move.checkIdentity).toHaveBeenCalledOnce();
+    expect(picker.onApplied).toHaveBeenCalledWith(listed);
+  });
+
+  it("只有明确允许公开访问时才创建限定指定仓库的公开组", async () => {
+    const picker = group({ name: "Open Build", visibility: "selected", allowsPublic: true, repositories: ["site", "site"] });
+    const request = list().mockResolvedValueOnce(json({ id: 111, full_name: "acme/site", visibility: "public" }))
+      .mockResolvedValueOnce(json({ ...raw, default: false, id: 12, name: "Open Build", visibility: "selected", allows_public_repositories: true }, 201))
+      .mockResolvedValueOnce(json({ token: "REG" }));
+    await authorizeRunners({ ...options(), group: picker }, request);
+    expect(request.mock.calls[3]?.[0]).toBe("https://api.github.com/repos/acme/site");
+    expect(request.mock.calls[4]?.[0]).toBe(base);
+    expect(request.mock.calls[4]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(request.mock.calls[4]?.[1]?.body))).toEqual({ name: "Open Build", visibility: "selected", selected_repository_ids: [111], allows_public_repositories: true });
+    expect(picker.onApplied).toHaveBeenCalledWith(expect.objectContaining({ allowsPublic: true, name: "Open Build" }));
+  });
+
+  it("指定公开仓库但未允许公开访问时不创建分组", async () => {
+    const picker = group({ name: "Build", visibility: "selected", allowsPublic: false, repositories: ["site"] });
+    const request = list().mockResolvedValueOnce(json({ id: 111, full_name: "acme/site", visibility: "public" }));
+    await expect(authorizeRunners({ ...options(), group: picker }, request)).rejects.toThrow("公开仓库");
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it.each<GroupChoice>([
+    { id: 10 }, { id: 777 }, { name: "default", visibility: "all", allowsPublic: true },
+    { name: "Build", visibility: "private", allowsPublic: true },
+    { name: "Build", visibility: "selected", allowsPublic: true, repositories: ["../site"] },
+    { name: "Build", visibility: "selected", allowsPublic: false, repositories: [] },
+  ])("无效分组选择中止后续写入：%j", async (choice) => {
+    const request = list();
+    await expect(authorizeRunners({ ...options(), group: group(choice) }, request)).rejects.toThrow();
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("权限不足时不暴露响应正文且不回退到默认组", async () => {
+    const request = list().mockResolvedValueOnce(json({ message: "SECRET" }, 403));
+    const picker = group({ name: "Build", visibility: "private", allowsPublic: false });
+    await expect(authorizeRunners({ ...options(), group: picker }, request)).rejects.toThrow(/创建 Runner 分组失败.*Self-hosted runners: write/);
+    expect(picker.onApplied).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(String(request.mock.calls[3]?.[1]?.body))).toEqual({ name: "Build", visibility: "private", allows_public_repositories: false });
   });
 });
 

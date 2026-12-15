@@ -438,6 +438,7 @@ export class UiHost {
           token: cmd.token,
           labels: cmd.labels,
           orgUrl: cmd.orgUrl,
+          runnerGroup: cmd.runnerGroup,
           workFolder: cmd.workFolder,
           packagePath: cmd.packagePath,
         };
@@ -449,6 +450,10 @@ export class UiHost {
         const request = { ...cmd };
         cmd.token = "";
         void this.fleet.registerBatch(request);
+        break;
+      }
+      case "select-group": {
+        this.fleet.selectGroup(cmd.selectionId, cmd.choice);
         break;
       }
       case "cancel-authorization": {

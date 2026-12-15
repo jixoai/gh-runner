@@ -21,6 +21,7 @@ const exec = promisify(execFile);
 export interface RunnerMeta {
   agentId: number | null;
   agentName: string | null;
+  poolName?: string;
   gitHubUrl: string | null;
   workFolder: string | null;
   configured: boolean;
@@ -33,12 +34,14 @@ export async function readRunnerMeta(dir: string): Promise<RunnerMeta> {
     const json = JSON.parse(raw) as {
       agentId?: number;
       agentName?: string;
+      poolName?: string;
       gitHubUrl?: string;
       workFolder?: string;
     };
     return {
       agentId: typeof json.agentId === "number" ? json.agentId : null,
       agentName: json.agentName ?? null,
+      poolName: typeof json.poolName === "string" ? json.poolName : undefined,
       gitHubUrl: json.gitHubUrl ?? null,
       workFolder: json.workFolder ?? null,
       configured: true,

@@ -14,7 +14,8 @@ Linux 上运行 `gh-runner` 默认进入交互菜单，不加载桌面 GUI；mac
 npx @jixoai/gh-runner                 # Linux 默认交互菜单
 npx @jixoai/gh-runner register        # macOS / Windows 显式启动注册 CLI
 gh-runner register                    # 交互式批量注册（1–10 个）
-gh-runner list                        # 列出实例、状态、自启动和目录
+gh-runner list                        # 列出实例、状态、自启动、目录和本地记录的分组
+gh-runner group <名称或ID>            # 切换组织 Runner 的分组，可新建分组
 gh-runner list --json                 # JSON 输出，便于脚本消费
 gh-runner start <名称或ID>
 gh-runner stop <名称或ID>
@@ -30,6 +31,17 @@ gh-runner autostart disable <名称或ID>
 ```bash
 npx @jixoai/gh-runner          # 或：pnpm dlx @jixoai/gh-runner / npm i -g @jixoai/gh-runner && gh-runner
 ```
+
+### 组织 Runner 分组
+
+- **注册目标**：先填写 GitHub 组织或仓库的完整地址。重新注册沿用原地址。仓库级 Runner 不使用组织分组。
+- **手机 / 浏览器授权**：组织级 Runner 在授权后显示 GitHub 返回的可用分组名称、默认标记和仓库访问范围。选择已有组或新建组，确认后再注册。一批实例共用一个组，选择时限 5 分钟。读取失败会提示原因，不会自动回退到默认组。
+- **已有注册 Token**：地址必须与签发 Token 的目标一致。短期注册 Token 不能列出或创建组；组织级注册可在 Token 下方填写已有组名，留空使用默认组。
+- **已有实例**：空闲时点击「切换分组」或运行 `gh-runner group <名称或ID>`，完成设备授权后选择组。只移动该 Runner，不注销、不改写 `.runner`，保留工作文件、进程和自启动设置。列表显示本地记录；在 GitHub 上直接修改的分组以 GitHub 为准。
+- **新建组**：默认仅私有仓库可用。也可选「指定仓库」或「所有仓库」，再单独开启「允许公开仓库使用该组」。指定仓库时只填本组织仓库名，逗号分隔，例如 `cli,website`，GitHub App 需能读取这些仓库的元数据。已有组的访问范围请通过「GitHub 分组设置」修改，切换 Runner 不会更改整组权限。
+- **只让某一台 Runner 服务公开仓库**：新建专用组，选「指定仓库」，填写目标仓库名并允许公开访问，仅加入该 Runner。权限对整组生效。公开仓库的外部 PR 可能在机器上执行不可信代码，请使用隔离环境，避免与私有任务共用主机和凭据。
+
+分组管理需要相应的组织管理权限、支持自定义组的 GitHub 套餐，以及安装到该组织的 GitHub App 的 `Self-hosted runners: write` 权限。详见 [GitHub 分组与访问策略](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)。
 
 ### 分发包下载与代理
 
@@ -91,9 +103,10 @@ HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 pnpm start
   - `导入…`：系统文件选择框选择本地已有包（`tar.gz` / `zip`）；
   - 选择列表中此前下载/导入的任意包。
   分发包准备好后，选择「手机 / 浏览器授权」：手机扫码打开 GitHub 官方设备授权页，输入
-  验证码并确认；也可在本机浏览器操作。一次确认后逐个解包、注册并启动，逐项显示结果。
+  验证码并确认；也可在本机浏览器操作。组织级注册需再确认分组，仓库级直接继续。随后逐个解包、注册并启动，逐项显示结果。
   可取消尚未完成的授权；部分失败不影响已成功的实例，并可返回编辑失败项。
   也保留「已有注册 Token」方式（有效期 1 小时，不是 PAT）。
+- **注册失败清理**：全新实例解包、配置或校验失败时，自动清理本次创建的本地安装文件、独立 Work 目录及空父目录。保留原有空目录、已有 Work 文件、共享分发包和同批成功实例。导入、复用原目录重新注册、注册成功后启动失败均不会删除安装目录。已创建的 GitHub 分组不会随本地失败删除，重试时可直接选择该组。
 - **启动/停止**：卡片按钮。作业中强停会弹确认（作业将被 GitHub 标记为失败）。
 - **注销 runner**：卡片「注销…」→ 弹出确认框，核对目标与目录、选择是否清理本地文件 → 下一步授权注销，使用手机 / 浏览器重新授权，或填写 GitHub
   移除页面给出的**注销 Token**（不是注册 Token / PAT）。授权后停止实例并执行官方注销命令，
@@ -161,7 +174,7 @@ Linux：opentray 的 ext-webview/dialog 不发布 Linux 原生运行时，暂不
 若选择在本机浏览器登录 GitHub，浏览器可能保留登录会话，需用户自行退出；工具不会自动清理浏览器会话。
 
 凭据生命周期：账号访问 Token / Refresh Token 不落盘、不进入前端或注册子进程，
-只用于为本批申请 runner 注册 Token；申请完即释放引用，再开始本机注册。注册 Token
+仅用于本次分组操作、核对指定仓库或申请 runner 注册 / 注销 Token；操作结束即释放引用，再开始本机配置。注册 Token
 仅存在于内存，通过 `ACTIONS_RUNNER_INPUT_TOKEN` 传给配置进程，不出现在命令行参数中；
 工具屏蔽进度输出中的该 Token，成功、失败或取消后均清理临时引用。
 不会读写用户已有的 `gh` 凭据、系统凭据库或浏览器登录状态。

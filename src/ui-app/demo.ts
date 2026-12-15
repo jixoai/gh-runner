@@ -4,6 +4,8 @@
  */
 
 import { store, type UiCommand } from "./lib/host";
+import type { FleetTask, RunnerGroup } from "../types.ts";
+import { parseRunnerTarget } from "../github-target.ts";
 import type { AuthorizationState, ConnectionState, DownloadState, RegistrationBatchState, RunnerOperationState, RunnerOperationRequest } from "../types.ts";
 import { downloadTemplateError } from "../download-source.ts";
 import { resolvePackageSelection, runnerPackageName } from "../runner-package.ts";
@@ -14,6 +16,7 @@ interface DemoInstance {
   name: string;
   agentId: number | null;
   orgUrl: string | null;
+  runnerGroup?: string;
   workFolder: string | null;
   configured: boolean;
   unregistered?: boolean;
@@ -36,6 +39,7 @@ const mk = (id: string, name: string, over: Partial<DemoInstance>): DemoInstance
   name,
   agentId: 99 + Number(name.slice(-2)) - 1,
   orgUrl: "https://github.com/jixoai",
+  runnerGroup: "Default",
   workFolder: "/Volumes/bnqkl/Users/kzf/gh-runner-work",
   configured: true,
   processState: "stopped",
@@ -97,11 +101,11 @@ let pendingBatch: Extract<UiCommand, { type: "register-batch" }> | null = null;
 let runnerOperation: RunnerOperationState | null = null;
 let pendingOperation: RunnerOperationRequest | null = null;
 
-const task = { kind: "none", status: "ok", message: null } as {
-  kind: "none" | "register" | "unregister" | "reregister";
-  status: "ok" | "running" | "error";
-  message: string | null;
-};
+const task: FleetTask = { kind: "none", status: "ok", message: null };
+const groups: RunnerGroup[] = [
+  { id: 1, name: "Default", visibility: "private", allowsPublic: false, isDefault: true },
+  { id: 2, name: "Open Source", visibility: "selected", allowsPublic: true, isDefault: false },
+];
 
 function ts(): string {
   const d = new Date();
@@ -140,7 +144,19 @@ function sink(): void {
 }
 
 export const demoHost = {
-  authorize(): void {
+  authorize(chosen?: string): void {
+    const request = pendingOperation ?? pendingBatch;
+    if (!request) return;
+    const url = pendingBatch?.targetUrl ?? instances.find((item) => item.id === pendingOperation?.id)?.orgUrl;
+    const target = url ? parseRunnerTarget(url) : null;
+    if (!chosen && request.method === "github" && target?.kind === "organization" && pendingOperation?.action !== "unregister") {
+      authorization = { status: "selecting", message: "选择 Runner 分组", selection: {
+        selectionId: String(Date.now()), organization: target.name, groups,
+      } };
+      sink();
+      return;
+    }
+    const group = target?.kind === "organization" ? chosen ?? (request.group?.mode === "named" ? request.group.name : "Default") : undefined;
     if (pendingOperation) {
       const command = pendingOperation;
       pendingOperation = null;
@@ -149,6 +165,15 @@ export const demoHost = {
       setTimeout(() => {
         const inst = instances.find((item) => item.id === command.id);
         if (!inst || !runnerOperation) return;
+        if (command.action === "move-group") {
+          inst.runnerGroup = group;
+          runnerOperation.status = task.status = "ok";
+          runnerOperation.message = task.message = `已切换到分组 ${group}（演示）`;
+          authorization = { status: "cleared", message: "临时凭据已清理（演示）" };
+          sink();
+          return;
+        }
+        inst.runnerGroup = group;
         inst.configured = command.action === "reregister";
         inst.unregistered = !inst.configured;
         inst.processState = "stopped";
@@ -197,6 +222,7 @@ export const demoHost = {
         fresh.dir = runner.dir;
         fresh.workFolder = runner.workFolder;
         fresh.orgUrl = command.targetUrl;
+        fresh.runnerGroup = group;
         instances.push(fresh);
         item.status = "ok";
         item.message = "已注册并启动（演示）";
@@ -209,6 +235,15 @@ export const demoHost = {
   command(cmd: UiCommand): void {
     if (cmd.type === "ack" || cmd.type === "hello") return;
     const inst = "id" in cmd ? instances.find((i) => i.id === cmd.id) : undefined;
+    if (cmd.type === "select-group" && authorization?.selection?.selectionId === cmd.selectionId) {
+      const { choice } = cmd;
+      if ("id" in choice) demoHost.authorize(groups.find((group) => group.id === choice.id)?.name);
+      else {
+        groups.push({ ...choice, id: groups.length + 1, isDefault: false });
+        demoHost.authorize(choice.name);
+      }
+      return;
+    }
     if (cmd.type === "open-work-dir") {
       task.kind = "none";
       task.status = "ok";

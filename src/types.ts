@@ -46,6 +46,7 @@ export interface InstanceView {
   name: string;
   agentId: number | null;
   orgUrl: string | null;
+  runnerGroup?: string;
   workFolder: string | null;
   configured: boolean;
   unregistered?: boolean;
@@ -64,7 +65,7 @@ export interface InstanceView {
 }
 
 export interface FleetTask {
-  kind: "register" | "unregister" | "reregister" | "none";
+  kind: "register" | RunnerOperationRequest["action"] | "none";
   status: "running" | "ok" | "error";
   message: string | null;
 }
@@ -98,8 +99,29 @@ export interface ReleaseInfo {
   metadataSource?: string;
 }
 
+export interface RunnerGroup {
+  id: number;
+  name: string;
+  isDefault: boolean;
+  visibility: "private" | "selected" | "all";
+  allowsPublic: boolean;
+}
+
+export type GroupChoice =
+  | { id: number }
+  | { name: string; visibility: RunnerGroup["visibility"]; allowsPublic: boolean; repositories?: string[] };
+
+export type RegistrationGroup = { mode: "choose" } | { mode: "named"; name: string };
+
+export interface GroupSelection {
+  selectionId: string;
+  organization: string;
+  groups: RunnerGroup[];
+}
+
 export interface AuthorizationState {
-  status: "requesting" | "waiting" | "exchanging" | "registering" | "cleared" | "error" | "cancelled";
+  status: "requesting" | "waiting" | "exchanging" | "selecting" | "registering" | "cleared" | "error" | "cancelled";
+  selection?: GroupSelection;
   userCode?: string;
   verificationUri?: string;
   expiresAt?: number;
@@ -119,13 +141,15 @@ export interface BatchRegistrationRequest {
   token: string;
   targetUrl: string;
   packagePath: string;
+  group?: RegistrationGroup;
   runners: { dir: string; name: string; labels: string; workFolder: string }[];
 }
 
 export interface RunnerOperationRequest {
   requestId: string;
   id: string;
-  action: "unregister" | "reregister";
+  action: "unregister" | "reregister" | "move-group";
+  group?: RegistrationGroup;
   method: "github" | "token";
   token: string;
   deleteLocalFiles?: boolean;
@@ -134,7 +158,7 @@ export interface RunnerOperationRequest {
 export interface RunnerOperationState {
   requestId: string;
   id: string;
-  action: "unregister" | "reregister";
+  action: RunnerOperationRequest["action"];
   status: "running" | "ok" | "error";
   message: string;
 }
@@ -207,6 +231,7 @@ export type UiCommand =
   | { type: "import-package" }
   | { type: "import-runner-dir" }
   | { type: "cancel-authorization" }
+  | { type: "select-group"; selectionId: string; choice: GroupChoice }
   | ({ type: "register-batch" } & BatchRegistrationRequest)
   | {
       type: "register";
@@ -215,6 +240,7 @@ export type UiCommand =
       token: string;
       labels: string;
       orgUrl: string;
+      runnerGroup?: string;
       workFolder: string;
       /** 选定分发包的绝对路径（下载缓存或导入路径）。 */
       packagePath: string;
@@ -233,5 +259,6 @@ export interface InstanceConfig {
   id: string;
   dir: string;
   autoStart: boolean;
+  group?: { agentId: number; targetUrl: string; name: string };
   unregistered?: { name: string; targetUrl: string; workFolder: string };
 }

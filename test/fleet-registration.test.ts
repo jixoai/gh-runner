@@ -28,6 +28,67 @@ beforeEach(() => {
 afterEach(async () => { await fleet.destroy(); });
 
 describe("一次授权批量创建", () => {
+  it("组织注册无需预选分组，授权后展示实际默认组名，确认后应用到整批", async () => {
+    const group = { id: 1, name: "Build Team", isDefault: true, visibility: "private" as const, allowsPublic: false };
+    vi.mocked(authorizeRunners).mockImplementation(async (options) => {
+      options.onCode({ userCode: "ABCD-1234", verificationUri: "https://github.com/login/device", expiresAt: Date.now() + 900_000 });
+      options.onAuthorized();
+      const choice = await options.group!.choose([group]);
+      expect(choice).toEqual({ id: 1 });
+      options.group!.onApplied(group);
+      return ["REG_1", "REG_2"];
+    });
+    const active = fleet.registerBatch(request());
+    await vi.waitFor(() => expect(fleet.snapshot().authorization?.status).toBe("selecting"));
+    expect(fleet.snapshot().authorization?.selection).toMatchObject({ organization: "acme", groups: [group] });
+    expect(fleet.snapshot().authorization?.userCode).toBeUndefined();
+    expect(registerRunner).not.toHaveBeenCalled();
+    fleet.selectGroup("expired", { id: 77 });
+    fleet.selectGroup(fleet.snapshot().authorization!.selection!.selectionId, { id: 1 });
+    await active;
+    expect(registerRunner).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(registerRunner).mock.calls.map(([req]) => req.runnerGroup)).toEqual(["Build Team", "Build Team"]);
+    expect(fleet.snapshot().authorization?.selection).toBeUndefined();
+  });
+
+  it("取消分组选择时不注册并清除会话", async () => {
+    vi.mocked(authorizeRunners).mockImplementation(async (options) => { await options.group!.choose([]); return []; });
+    const active = fleet.registerBatch(request());
+    await vi.waitFor(() => expect(fleet.snapshot().authorization?.status).toBe("selecting"));
+    fleet.cancelAuthorization();
+    await active;
+    expect(registerRunner).not.toHaveBeenCalled();
+    expect(fleet.snapshot().authorization?.status).toBe("cancelled");
+    expect(fleet.snapshot().registrationBatch?.credentialsCleared).toBe(true);
+  });
+
+  it("仓库注册直接授权，不查询组织分组", async () => {
+    const targetUrl = "https://github.com/acme/site";
+    await fleet.registerBatch({ ...request(), targetUrl });
+    expect(vi.mocked(authorizeRunners).mock.calls[0]![0].group).toBeUndefined();
+    expect(registerRunner).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(registerRunner).mock.calls[0]![0]).toMatchObject({ orgUrl: targetUrl, runnerGroup: undefined });
+  });
+
+  it.each(["github", "token"] as const)("%s 方式未配置目标时不授权、不创建并清理输入凭据", async (method) => {
+    const input = { ...request(), method, token: "REG", targetUrl: " " };
+    await fleet.registerBatch(input);
+    expect(input.token).toBe("");
+    expect(fleet.snapshot().task.message).toContain("组织或仓库地址");
+    expect(authorizeRunners).not.toHaveBeenCalled();
+    expect(registerRunner).not.toHaveBeenCalled();
+  });
+
+  it("手动注册 Token 只能填写已有组名，仓库拒绝任何组", async () => {
+    const manual = { ...request(), method: "token" as const, token: "REG" };
+    await fleet.registerBatch({ ...manual, group: { mode: "choose" } });
+    await fleet.registerBatch({ ...manual, targetUrl: "https://github.com/acme/site", group: { mode: "named", name: "Build" } });
+    expect(registerRunner).not.toHaveBeenCalled();
+    await fleet.registerBatch({ ...manual, group: { mode: "named", name: " Build " } });
+    expect(authorizeRunners).not.toHaveBeenCalled();
+    expect(vi.mocked(registerRunner).mock.calls[0]?.[0].runnerGroup).toBe("Build");
+  });
+
   it("授权一次，顺序注册全部实例，快照不包含任何 Token", async () => {
     const snapshots: Snapshot[] = [];
     fleet.onSnapshot((snapshot) => snapshots.push(snapshot));

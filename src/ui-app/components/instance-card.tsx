@@ -1,4 +1,5 @@
-import { Play, Square, FolderOpen, TriangleAlert, Unplug, RotateCw } from "lucide-react";
+import { Play, Square, FolderOpen, TriangleAlert, Unplug, RotateCw, Group } from "lucide-react";
+import { isOrganizationUrl } from "../../github-target.ts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -40,12 +41,13 @@ export function InstanceCard({
   selected: boolean;
   onSelect: (id: string) => void;
   tick: number;
-  onManage: (inst: InstanceView) => void;
+  onManage: (inst: InstanceView, moving?: boolean) => void;
   operationBusy?: boolean;
 }) {
   const startable = inst.processState === "stopped" && inst.configured && !operationBusy;
   const stoppable = inst.processState === "running" || inst.processState === "starting";
   const busy = inst.currentJob !== null;
+  const canGroup = inst.configured && !!inst.agentId && isOrganizationUrl(inst.orgUrl);
 
   const onStop = () => {
     if (busy) {
@@ -136,14 +138,17 @@ export function InstanceCard({
         </div>
       </div>
 
-      <div className="text-xs text-muted-foreground">
-        #{inst.agentId ?? "—"} · <span className="truncate align-middle">{inst.dir}</span>
+      <div className="break-all text-xs text-muted-foreground">
+        #{inst.agentId ?? "—"} · {canGroup && inst.runnerGroup && <span title="本地记录，外部变更以 GitHub 为准">{inst.runnerGroup} · </span>}{inst.dir}
       </div>
 
       <div className="flex flex-wrap items-center gap-2" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
         <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={!inst.workFolder} onClick={() => store.send({ type: "open-work-dir", id: inst.id })}>
           <FolderOpen className="size-3.5" />打开工作目录
         </Button>
+        {canGroup && <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={operationBusy} onClick={() => onManage(inst, true)}>
+          <Group className="size-3.5" />切换分组
+        </Button>}
         {(inst.configured || inst.unregistered) && <Button size="sm" variant="ghost" className="ml-auto h-7 px-2 text-xs" disabled={operationBusy} onClick={() => onManage(inst)}>
           {inst.unregistered ? <RotateCw className="size-3.5" /> : <Unplug className="size-3.5" />}{inst.unregistered ? "重新注册" : "注销…"}
         </Button>}

@@ -9,10 +9,11 @@
  */
 
 import { spawn } from "node:child_process";
-import { readdir, mkdir } from "node:fs/promises";
+import { lstat, mkdir, readdir, rm, rmdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { readRunnerMeta } from "./discover.ts";
+import { parseRunnerTarget, runnerGroupName } from "./github-target.ts";
 import {
   IS_WIN,
   PLATFORM,
@@ -30,10 +31,12 @@ export interface RegisterRequest {
   token: string;
   labels: string;
   orgUrl: string;
+  runnerGroup?: string;
   workFolder: string;
   /** 选定的分发包（下载缓存或导入的本地路径）；null 时回退旧版自动探测（searchDirs 内）。 */
   packagePath: string | null;
   reusePackage?: boolean;
+  requireNew?: boolean;
 }
 
 export type ProgressSink = (line: string) => void;
@@ -60,9 +63,10 @@ async function runStep(
       stdio: ["ignore", "pipe", "pipe"],
       env: token ? { ...process.env, ACTIONS_RUNNER_INPUT_TOKEN: token } : process.env,
     });
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill("SIGKILL");
-      reject(new Error(`${title} 超时（${timeoutMs / 1000}s）`));
     }, timeoutMs);
     child.stdout!.setEncoding("utf8");
     child.stderr!.setEncoding("utf8");
@@ -83,10 +87,48 @@ async function runStep(
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve();
+      if (timedOut) reject(new Error(`${title} 超时（${timeoutMs / 1000}s）`));
+      else if (code === 0) resolve();
       else reject(new Error(`${title} 退出码 ${code}`));
     });
   });
+}
+
+// 只回滚全新安装。Work 目录可能已有用户数据；中间父目录只允许删除空目录。
+async function prepareDirectory(path: string, install: boolean): Promise<(() => Promise<void>) | null> {
+  const dir = resolve(path);
+  const firstCreated = await mkdir(dir, { recursive: true });
+  if (!firstCreated && !install) return null;
+  const original = await lstat(dir);
+  if (!original.isDirectory()) throw new Error(`请使用实际目录：${dir}`);
+  const existing = await readdir(dir);
+  if (existing.some((name) => name !== ".DS_Store")) throw new Error(`目录已被占用：${dir}`);
+  return async () => {
+    const current = await lstat(dir).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (current) {
+      if (current.dev !== original.dev || current.ino !== original.ino || !current.isDirectory()) {
+        throw new Error(`目录已被替换，跳过清理：${dir}`);
+      }
+      const remove = (entry: string) => rm(entry, { recursive: true, force: true, maxRetries: 3 });
+      if (firstCreated) await remove(dir);
+      else {
+        for (const name of await readdir(dir)) {
+          if (!existing.includes(name)) await remove(join(dir, name));
+        }
+      }
+    }
+    if (firstCreated) {
+      for (let parent = dirname(dir); parent !== dirname(firstCreated) && parent !== dirname(parent); parent = dirname(parent)) {
+        try { await rmdir(parent); }
+        catch (error) {
+          if (["ENOTEMPTY", "EEXIST", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) break;
+          throw error;
+        }
+      }
+    }
+  };
 }
 
 /** 旧版回退：在 searchDirs 的约定位置（actions-runner/）探测既有分发包。 */
@@ -131,6 +173,7 @@ export async function registerRunner(
   onProgress: ProgressSink,
 ): Promise<RegisterResult> {
   const dir = req.dir;
+  const rollback: (() => Promise<void>)[] = [];
   try {
     if (!dir || !isAbsolutePath(dir)) {
       throw new Error("实例目录必须是绝对路径");
@@ -139,6 +182,7 @@ export async function registerRunner(
     // Attach 路径：目录已含 .runner（此前注册过的实例）→ 直接接入清单，
     // 不解包不重注册，也不需要 Token/名称/Work 目录（恢复丢失清单的官方路径）。
     if (existsSync(join(dir, ".runner"))) {
+      if (req.requireNew || req.reusePackage) throw new Error("目录已被其他进程注册，请刷新后重试");
       onProgress(`检测到已注册实例（${dir}）→ 接入管理清单`);
       const meta = await readRunnerMeta(dir);
       if (!meta.configured) throw new Error(".runner 存在但无法解析（损坏？）");
@@ -150,13 +194,15 @@ export async function registerRunner(
     }
 
     if (!req.token.trim()) throw new Error("缺少 runner 注册 Token（有效期 1 小时）");
+    const group = req.runnerGroup?.trim() ? runnerGroupName(req.runnerGroup) : "";
     const pkg = req.reusePackage ? null : await validateNewRunner(req, searchDirs);
-    if (!existsSync(dir)) {
-      onProgress(`创建目录 ${dir}`);
-      await mkdir(dir, { recursive: true });
-    }
+    const target = parseRunnerTarget(req.orgUrl);
+    if (group && target.kind !== "organization") throw new Error("只有组织级 runner 支持分组");
 
     if (pkg) {
+      if (!existsSync(dir)) onProgress(`创建目录 ${dir}`);
+      const undo = await prepareDirectory(dir, true);
+      if (undo) rollback.push(undo);
       onProgress(`使用分发包 ${basenameOf(pkg)}`);
 
       // bsdtar 自动识别 tar.gz/zip（macOS、Linux、Win10+ 内置）
@@ -177,15 +223,20 @@ export async function registerRunner(
     if (!existsSync(join(dir, reg.file.replace("./", ""))) && !IS_WIN) {
       throw new Error("解包结果缺少 config.sh：包内容与预期不符");
     }
+    if (pkg) {
+      const undo = await prepareDirectory(req.workFolder.trim(), false);
+      if (undo) rollback.push(undo);
+    }
     await runStep(
       IS_WIN ? "Listener configure 注册" : "config.sh 注册",
       reg.file,
       [
         ...reg.prefixArgs,
         "--url",
-        req.orgUrl.trim() || "https://github.com/jixoai",
+        target.url,
         "--name",
         req.name.trim(),
+        ...(group ? ["--runnergroup", group] : []),
         "--labels",
         req.labels.trim() || defaultLabels(),
         "--work",
@@ -198,11 +249,23 @@ export async function registerRunner(
     );
 
     const meta = await readRunnerMeta(dir);
-    if (!meta.configured) throw new Error("注册后未找到 .runner，注册疑似失败，请查看上方输出");
+    if (!meta.configured || !Number.isSafeInteger(meta.agentId) || (meta.agentId ?? 0) <= 0 ||
+        typeof meta.agentName !== "string" || !meta.agentName.trim()) {
+      throw new Error("注册后未找到有效的 .runner，请检查 GitHub 上的注册状态");
+    }
+    rollback.length = 0;
     onProgress(`✔ 注册成功：${meta.agentName}（agentId=${meta.agentId}）`);
     return { ok: true, error: null, runnerDir: dir };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    let message = err instanceof Error ? err.message : String(err);
+    if (rollback.length) {
+      const errors: string[] = [];
+      for (const undo of rollback.reverse()) {
+        try { await undo(); }
+        catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
+      }
+      message += errors.length ? `；本地清理未完成：${errors.join("；")}` : "；已清理本次创建的本地文件";
+    }
     onProgress(`✘ 注册失败：${message}`);
     return { ok: false, error: message, runnerDir: dir };
   }

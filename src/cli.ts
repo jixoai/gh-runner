@@ -5,7 +5,9 @@ import { join, resolve } from "node:path";
 import QRCode from "qrcode";
 import { Fleet } from "./fleet.ts";
 import { githubClientId } from "./github-auth.ts";
-import { parseRunnerTarget } from "./github-target.ts";
+import { isOrganizationUrl, parseRunnerTarget } from "./github-target.ts";
+import { groupAccess, groupSettingsUrl, validateGroupChoice } from "./runner-groups.ts";
+import type { GroupChoice, GroupSelection, RegistrationGroup } from "./types.ts";
 import { ARCH, defaultLabels, PLATFORM } from "./platform.ts";
 
 const NAME_RE = /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/;
@@ -40,6 +42,7 @@ Usage:
 Commands:
   (no command)                 Interactive setup/menu
   register                     Register one or more runners interactively
+  group <name|id>              Move an organization runner to an existing or new group
   list [--json]                List discovered runners
   start <name|id>              Start a runner
   stop <name|id>               Stop a runner
@@ -51,15 +54,56 @@ Registration supports GitHub device authorization (phone/browser) or a short-liv
 runner registration token entered interactively. Do not pass tokens as arguments.`);
 }
 
-async function ask(prompt: string, fallback?: string): Promise<string> {
+async function ask(prompt: string, fallback?: string, signal?: AbortSignal): Promise<string> {
   const rl = createInterface({ input: stdin, output: stdout });
   try {
     const suffix = fallback ? ` [${fallback}]` : "";
-    const answer = (await rl.question(`${prompt}${suffix}: `)).trim();
+    const answer = (await rl.question(`${prompt}${suffix}: `, { signal })).trim();
     return answer || fallback || "";
   } finally {
     rl.close();
   }
+}
+
+async function promptGroup(selection: GroupSelection, signal: AbortSignal): Promise<GroupChoice | null> {
+  const { groups, organization } = selection;
+  const question = (text: string, fallback?: string) => ask(text, fallback, signal);
+  console.log(`\n${organization} 的 Runner 分组：${groupSettingsUrl(organization)}`);
+  groups.forEach((group, i) => console.log(`${i + 1}) ${group.name}${group.isDefault ? "（默认）" : ""} · ${groupAccess(group)}`));
+  while (true) {
+    const answer = await question("选择分组序号，输入 new 新建，留空取消");
+    if (!answer) return null;
+    const selected = groups[Number(answer) - 1];
+    if (selected) {
+      if (selected.allowsPublic && (await question("该组允许公开仓库，外部 PR 可能执行不可信代码。输入 yes 确认加入", "no")) !== "yes") continue;
+      return { id: selected.id };
+    }
+    if (answer !== "new") continue;
+    const name = await question("新分组名称");
+    const scope = await question("仓库范围：1) 仅私有  2) 指定仓库  3) 所有仓库", "1");
+    if (!["1", "2", "3"].includes(scope)) continue;
+    const visibility = scope === "2" ? "selected" : scope === "3" ? "all" : "private";
+    const repositories = visibility === "selected" ? (await question("仓库名（不含组织前缀，逗号分隔）")).split(/[,，\s]+/).filter(Boolean) : undefined;
+    const allowsPublic = visibility !== "private" && (await question("允许公开仓库使用该组？外部 PR 可能执行不可信代码。输入 yes 允许", "no")) === "yes";
+    const choice: GroupChoice = { name, visibility, repositories, allowsPublic };
+    try { validateGroupChoice(groups, choice); return choice; }
+    catch (error) { console.error((error as Error).message); }
+  }
+}
+
+function watchGroupSelection(fleet: Fleet): () => void {
+  const controller = new AbortController();
+  let lastId = "";
+  const unsubscribe = fleet.onSnapshot(({ authorization }) => {
+    const selection = authorization?.selection;
+    if (!selection || selection.selectionId === lastId) return;
+    lastId = selection.selectionId;
+    void promptGroup(selection, controller.signal).then((choice) => {
+      if (choice) fleet.selectGroup(selection.selectionId, choice);
+      else fleet.cancelAuthorization();
+    }).catch(() => { if (!controller.signal.aborted) fleet.cancelAuthorization(); });
+  });
+  return () => { unsubscribe(); controller.abort(); };
 }
 
 async function askSecret(prompt: string): Promise<string> {
@@ -97,6 +141,7 @@ function printSnapshot(snapshot: ReturnType<Fleet["snapshot"]>, json: boolean): 
       name: item.name,
       dir: item.dir,
       target: item.orgUrl,
+      group: isOrganizationUrl(item.orgUrl) ? item.runnerGroup ?? null : null,
       status: item.processState,
       connectionState: item.connectionState,
       configured: item.configured,
@@ -112,9 +157,10 @@ function printSnapshot(snapshot: ReturnType<Fleet["snapshot"]>, json: boolean): 
     console.log("没有发现 runner。运行 `gh-runner register` 开始配置。 ");
     return;
   }
-  console.log("NAME\tSTATUS\tAUTO-START\tID\tDIRECTORY");
+  console.log("NAME\tSTATUS\tAUTO-START\tID\tDIRECTORY\tGROUP");
   for (const item of snapshot.instances) {
-    console.log(`${item.name}\t${item.processState}${item.currentJob ? ` (${item.currentJob.job})` : ""}\t${item.autoStart ? "yes" : "no"}\t${item.id}\t${item.dir}`);
+    const group = isOrganizationUrl(item.orgUrl) ? item.runnerGroup : null;
+    console.log(`${item.name}\t${item.processState}${item.currentJob ? ` (${item.currentJob.job})` : ""}\t${item.autoStart ? "yes" : "no"}\t${item.id}\t${item.dir}\t${group || "-"}`);
   }
 }
 
@@ -126,7 +172,7 @@ function findRunner(fleet: Fleet, selector: string) {
 
 async function registerInteractive(fleet: Fleet): Promise<void> {
   const targetUrl = await ask("GitHub 组织或仓库 URL（例如 https://github.com/acme）");
-  parseRunnerTarget(targetUrl);
+  const target = parseRunnerTarget(targetUrl);
   const countRaw = await ask("要配置几个 runner（1–10）", "1");
   const count = Number(countRaw);
   if (!Number.isInteger(count) || count < 1 || count > 10) throw new Error("runner 数量必须为 1–10");
@@ -177,10 +223,16 @@ async function registerInteractive(fleet: Fleet): Promise<void> {
   console.log(`  ✓ 安装包就绪：${packagePath.split(/[\\/]/).pop()}`);
 
   const method = (await ask("授权方式：1) 手机/浏览器 GitHub 授权  2) 输入 runner 注册 Token", "1")) === "2" ? "token" : "github";
+  let group: RegistrationGroup | undefined;
   if (method === "token") console.log("\n[2/3] 输入短期 Runner registration token");
   const token = method === "token" ? await askSecret("输入短期 runner registration token（非 PAT）") : "";
+  if (target.kind === "organization" && method === "token") {
+    const name = await ask("已有 Runner 分组名（注册 Token 无法列出分组，留空使用默认组）");
+    if (name) group = { mode: "named", name };
+  }
   const input = {
     method,
+    group,
     clientId: githubClientId(),
     token,
     targetUrl,
@@ -205,7 +257,7 @@ async function registerInteractive(fleet: Fleet): Promise<void> {
     if (auth?.status && auth.status !== previousAuthorizationStatus) {
       previousAuthorizationStatus = auth.status;
       if (auth.status === "requesting") console.log("\n[2/3] 正在申请 GitHub 设备授权…");
-      if (auth.status === "exchanging") console.log("  ✓ 已确认，正在申请 Runner 注册凭据…");
+      if (auth.status === "exchanging") console.log(`  ✓ 已确认，${auth.message}`);
       if (auth.status === "registering") console.log("\n[3/3] 正在配置 Runner");
     }
     for (const item of snapshot.registrationBatch?.items ?? []) {
@@ -218,11 +270,15 @@ async function registerInteractive(fleet: Fleet): Promise<void> {
       }
     }
   });
+  const stopGroups = watchGroupSelection(fleet);
   try {
     await fleet.registerBatch({ ...input, runners: [...runners] });
   } finally {
+    stopGroups();
     stopProgress();
   }
+  const task = fleet.snapshot().task;
+  if (task.status === "error" && fleet.snapshot().authorization?.status !== "cleared") throw new Error(task.message ?? "注册失败");
   const result = fleet.snapshot().registrationBatch;
   if (result?.items.some((item) => item.status === "error")) process.exitCode = 1;
   const registered = result?.items.filter((item) => item.status === "ok") ?? [];
@@ -300,19 +356,40 @@ async function removeRunner(fleet: Fleet, selector: string): Promise<void> {
   console.log(`Runner ${runner.name} 已从 GitHub 注销${deleteFiles ? "并删除本地文件" : "；本地文件已保留"}`);
 }
 
+async function moveRunner(fleet: Fleet, selector: string): Promise<void> {
+  const runner = findRunner(fleet, selector);
+  if (!runner.configured || !isOrganizationUrl(runner.orgUrl)) throw new Error("只有已注册的组织级 runner 支持切换分组");
+  console.log(`切换分组：${runner.name} · ${runner.orgUrl} · 本地记录：${runner.runnerGroup || "未知"}`);
+  let previousCode = "";
+  const stopGroups = watchGroupSelection(fleet);
+  const stop = fleet.onSnapshot(({ authorization: auth }) => {
+    if (!auth?.userCode || auth.userCode === previousCode) return;
+    previousCode = auth.userCode;
+    void formatDeviceAuthorization(auth.verificationUri!, auth.userCode).then(console.log)
+      .catch(() => console.log(`打开 ${auth.verificationUri} 并输入验证码 ${auth.userCode}`));
+  });
+  try {
+    await fleet.operateRunner({ requestId: `cli-${Date.now()}`, id: runner.id, action: "move-group", method: "github", token: "" });
+    const state = fleet.snapshot().runnerOperation;
+    if (state?.status !== "ok") throw new Error(state?.message ?? "切换失败");
+    console.log(state.message);
+  } finally { stop(); stopGroups(); }
+}
+
 async function interactiveMenu(fleet: Fleet): Promise<void> {
   while (true) {
-    console.log("\n1) 列出 runners  2) 注册 runners  3) 启动  4) 停止  5) 注销/删除  6) 配置自启动  0) 退出");
+    console.log("\n1) 列出 runners  2) 注册 runners  3) 启动  4) 停止  5) 注销/删除  6) 配置自启动  7) 切换分组  0) 退出");
     const choice = await ask("请选择", "1");
     if (choice === "0") return;
     if (choice === "1") printSnapshot(fleet.snapshot(), false);
     else if (choice === "2") await registerInteractive(fleet);
-    else if (choice === "3" || choice === "4" || choice === "5" || choice === "6") {
+    else if (["3", "4", "5", "6", "7"].includes(choice)) {
       printSnapshot(fleet.snapshot(), false);
       const selector = await ask("输入 runner 名称或 ID");
       if (choice === "3") await runAction(fleet, findRunner(fleet, selector).id, "start");
       if (choice === "4") await runAction(fleet, findRunner(fleet, selector).id, "stop");
       if (choice === "5") await removeRunner(fleet, selector);
+      if (choice === "7") await moveRunner(fleet, selector);
       if (choice === "6") {
         const action = (await ask("自启动操作：enable / disable", "enable")).toLowerCase();
         await configureAutostart(fleet, selector, action === "enable");
@@ -329,6 +406,10 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
   try {
     if (!command) return await interactiveMenu(fleet);
     if (command === "register") return await registerInteractive(fleet);
+    if (command === "group") {
+      if (!rest[0]) throw new Error("用法：gh-runner group <name|id>");
+      return await moveRunner(fleet, rest[0]);
+    }
     if (command === "list" || command === "ls") return printSnapshot(fleet.snapshot(), rest.includes("--json"));
     if (command === "start" || command === "stop") {
       if (!rest[0]) throw new Error(`用法：gh-runner ${command} <name|id>`);

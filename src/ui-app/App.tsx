@@ -16,7 +16,7 @@ export function App() {
   const summary = store.summary;
   const [selected, setSelected] = useState<string | null>(null);
   const [registerOpen, setRegisterOpen] = useState(false);
-  const [managed, setManaged] = useState<InstanceView | null>(null);
+  const [managed, setManaged] = useState<{ inst: InstanceView; moving: boolean } | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
 
   useEffect(() => {
@@ -83,7 +83,7 @@ export function App() {
                 selected={inst.id === effectiveSelected}
                 onSelect={setSelected}
                 tick={tick}
-                onManage={setManaged}
+                onManage={(inst, moving = false) => setManaged({ inst, moving })}
                 operationBusy={summary?.task.status === "running"}
               />
             ))
@@ -100,7 +100,7 @@ export function App() {
       </main>
 
       {registerOpen && <RegisterDialog open onOpenChange={setRegisterOpen} summary={summary} />}
-      {managed && <RunnerOperationDialog inst={managed} summary={summary} onClose={() => setManaged(null)} />}
+      {managed && <RunnerOperationDialog {...managed} summary={summary} onClose={() => setManaged(null)} />}
       <Toaster position="top-center" richColors closeButton />
     </div>
   );

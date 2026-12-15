@@ -12,6 +12,7 @@
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir, hostname } from "node:os";
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { realpath, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { DirTail } from "./tailer.ts";
@@ -35,7 +36,8 @@ import {
 import { configDir, loadConfig, saveConfig, upsertInstance } from "./config.ts";
 import { registerRunner, unregisterRunner, validateNewRunner, type RegisterRequest } from "./register.ts";
 import { authorizeRunners, githubClientId } from "./github-auth.ts";
-import { parseRunnerTarget } from "./github-target.ts";
+import { parseRunnerTarget, runnerGroupName, type RunnerTarget } from "./github-target.ts";
+import type { GroupAction } from "./github-groups.ts";
 import {
   listPackages,
   PackageDownload,
@@ -46,6 +48,9 @@ import type { RunnerPackageSelection } from "./runner-package.ts";
 import type {
   CurrentJob,
   FleetTask,
+  GroupChoice,
+  RegistrationGroup,
+  RunnerGroup,
   InstanceView,
   ProcessState,
   ConnectionState,
@@ -78,6 +83,14 @@ function pathsOverlap(first: string, second: string): boolean {
 
 function pathContains(parent: string, child: string): boolean {
   return child === parent || child.startsWith(`${parent}/`);
+}
+
+function registrationGroup(target: RunnerTarget, method: string, group?: RegistrationGroup): string | undefined {
+  if (!group) return;
+  if (target.kind !== "organization") throw new Error("只有组织级 runner 支持分组");
+  if (group.mode === "named" && method === "token") return runnerGroupName(group.name);
+  if (method === "github" && group.mode !== "choose") throw new Error("请在 GitHub 授权后选择分组");
+  if (group.mode !== "choose" || method !== "github") throw new Error("选择或创建分组需要 GitHub 设备授权");
 }
 
 export interface BootOptions {
@@ -134,6 +147,8 @@ export class Fleet {
   #authController: AbortController | null = null;
   #runnerOperation: RunnerOperationState | null = null;
   #operationId: string | null = null;
+  #pendingGroup: { id: string; resolve: (choice: GroupChoice) => void } | null = null;
+  #installing: string | null = null;
 
   async boot(options: BootOptions = {}): Promise<void> {
     this.#persist = options.persist ?? true;
@@ -184,7 +199,7 @@ export class Fleet {
       task: this.#task,
       packages: this.#packages,
       download: this.#download,
-      authorization: this.#authorization ? { ...this.#authorization } : null,
+      authorization: this.#authorization ? structuredClone(this.#authorization) : null,
       registrationBatch: this.#registrationBatch ? structuredClone(this.#registrationBatch) : null,
       runnerOperation: this.#runnerOperation ? { ...this.#runnerOperation } : null,
       registrationDefaults: {
@@ -513,11 +528,12 @@ export class Fleet {
     this.#task = { kind: "register", status: "running", message: null };
     this.#emit();
     const existing = this.#rts.get(instanceIdOf(req.dir));
+    this.#installing = instanceIdOf(req.dir);
     const result = await registerRunner(req, this.#config?.searchDirs ?? [], (line) => {
       this.#task = { kind: "register", status: "running", message: line };
       if (existing) this.#pushLog(existing, line);
       this.#emitSoon();
-    });
+    }).finally(() => { this.#installing = null; });
     if (result.ok) {
       const id = instanceIdOf(result.runnerDir);
       const rt = this.#ensureRt(result.runnerDir, true);
@@ -543,6 +559,61 @@ export class Fleet {
     this.#authController?.abort();
   }
 
+  selectGroup(selectionId: string, choice: GroupChoice): void {
+    if (this.#pendingGroup && this.#pendingGroup.id === selectionId) this.#pendingGroup.resolve(choice);
+  }
+
+  async #chooseGroup(organization: string, groups: RunnerGroup[], signal: AbortSignal): Promise<GroupChoice> {
+    signal.throwIfAborted();
+    const selectionId = randomUUID();
+    const waiting = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
+    try {
+      const choice = await new Promise<GroupChoice>((resolve, reject) => {
+        const cancel = () => reject(new Error("分组选择超时或已取消，请重新授权"));
+        waiting.addEventListener("abort", cancel, { once: true });
+        this.#pendingGroup = { id: selectionId, resolve: (value) => {
+          waiting.removeEventListener("abort", cancel);
+          resolve(value);
+        } };
+        this.#authorization = { status: "selecting", selection: { selectionId, organization, groups }, message: "选择 Runner 分组" };
+        this.#emit();
+      });
+      signal.throwIfAborted();
+      this.#authorization = { status: "registering", message: "正在应用 Runner 分组…" };
+      this.#emit();
+      return choice;
+    } finally {
+      this.#pendingGroup = null;
+    }
+  }
+
+  async #authorize(target: RunnerTarget, signal: AbortSignal, options: {
+    count: number; clientId?: string; removing?: boolean; move?: GroupAction["move"];
+  }) {
+    this.#authorization = { status: "requesting", message: "正在申请设备验证码…" };
+    this.#emit();
+    let runnerGroup: string | undefined;
+    const chooseGroup = target.kind === "organization" && !options.removing;
+    const tokens = await authorizeRunners({
+      clientId: options.clientId?.trim() || githubClientId(), targetUrl: target.url, count: options.count, signal,
+      purpose: options.removing ? "remove" : "register",
+      group: chooseGroup ? {
+        choose: (groups) => this.#chooseGroup(target.name, groups, signal),
+        move: options.move,
+        onApplied: (group) => { runnerGroup = group.name; },
+      } : undefined,
+      onCode: (code) => {
+        this.#authorization = { status: "waiting", ...code, message: "请在手机或浏览器上确认授权" };
+        this.#emit();
+      },
+      onAuthorized: () => {
+        this.#authorization = { status: "exchanging", message: chooseGroup ? `正在读取 ${target.name} 的 Runner 分组…` : `正在申请${options.removing ? "注销" : "注册"} Token…` };
+        this.#emit();
+      },
+    });
+    return { tokens, runnerGroup };
+  }
+
   async registerBatch(input: BatchRegistrationRequest): Promise<void> {
     if (this.#task.status === "running" || this.#operationId !== null) {
       input.token = "";
@@ -561,12 +632,14 @@ export class Fleet {
       }
       if (input.method !== "github" && input.method !== "token") throw new Error("请选择授权方式");
       const target = parseRunnerTarget(input.targetUrl);
+      let runnerGroup = registrationGroup(target, input.method, input.group);
       const requests = input.runners.map((runner) => ({
-        ...runner,
+        labels: runner.labels,
         dir: runner.dir.trim(),
         name: runner.name.trim(),
         workFolder: runner.workFolder.trim(),
         token: "",
+        requireNew: true,
         orgUrl: target.url,
         packagePath: input.packagePath,
       }));
@@ -599,22 +672,11 @@ export class Fleet {
       }
       this.#registrationBatch.items = requests.map((req) => ({ name: req.name, dir: req.dir, status: "pending", message: "等待注册" }));
       if (input.method === "github") {
-        this.#authorization = { status: "requesting", message: "正在申请设备验证码…" };
-        this.#emit();
-        tokens = await authorizeRunners({
-          clientId: input.clientId.trim() || githubClientId(),
-          targetUrl: target.url,
-          count: requests.length,
-          signal: controller.signal,
-          onCode: (code) => {
-            this.#authorization = { status: "waiting", ...code, message: "请在手机或浏览器上确认授权" };
-            this.#emit();
-          },
-          onAuthorized: () => {
-            this.#authorization = { status: "exchanging", message: "授权成功，正在申请本批 runner 注册 Token…" };
-            this.#emit();
-          },
+        const auth = await this.#authorize(target, controller.signal, {
+          clientId: input.clientId, count: requests.length,
         });
+        tokens = auth.tokens;
+        runnerGroup = auth.runnerGroup ?? runnerGroup;
         controller.signal.throwIfAborted();
         this.#authorization = { status: "registering", message: "账号访问凭据已从本次会话释放，正在注册 runner" };
       } else {
@@ -627,11 +689,12 @@ export class Fleet {
         const item = this.#registrationBatch.items[index]!;
         item.status = "registering";
         item.message = "解包并配置…";
-        req.token = tokens[index]!;
+        const registration = { ...req, token: tokens[index]!, runnerGroup };
         tokens[index] = "";
+        this.#installing = instanceIdOf(req.dir);
         this.#emit();
         try {
-          const result = await registerRunner(req, this.#config?.searchDirs ?? [], (message) => {
+          const result = await registerRunner(registration, this.#config?.searchDirs ?? [], (message) => {
             item.message = message;
             this.#task.message = `${index + 1}/${requests.length} · ${req.name}：${message}`;
             this.#emitSoon();
@@ -645,12 +708,13 @@ export class Fleet {
           }
           await this.start(rt.id);
           item.status = "ok";
-          item.message = rt.lastError ? `已注册；启动失败，请从实例卡片重试：${rt.lastError}` : "已注册并启动";
+          item.message = (rt.lastError ? `已注册；启动失败，请从实例卡片重试：${rt.lastError}` : "已注册并启动") + (runnerGroup ? ` · ${runnerGroup}` : "");
         } catch (error) {
           item.status = "error";
           item.message = error instanceof Error ? error.message : "注册失败，请检查目录和网络后重试";
         } finally {
-          req.token = "";
+          this.#installing = null;
+          registration.token = "";
           this.#emit();
         }
       }
@@ -679,7 +743,8 @@ export class Fleet {
   async operateRunner(input: RunnerOperationRequest): Promise<void> {
     if (this.#task.status === "running" || this.#operationId !== null) { input.token = ""; return; }
     const removing = input.action === "unregister";
-    const title = removing ? "注销" : "重新注册";
+    const moving = input.action === "move-group";
+    const title = moving ? "切换分组" : removing ? "注销" : "重新注册";
     const controller = new AbortController();
     this.#authController = controller;
     this.#operationId = input.id;
@@ -697,21 +762,51 @@ export class Fleet {
     };
     try {
       while (this.#ticking) await delay(25, undefined, { signal: controller.signal });
-      if (input.action !== "unregister" && input.action !== "reregister") throw new Error("不支持的 runner 操作");
+      if (!moving && !removing && input.action !== "reregister") throw new Error("不支持的 runner 操作");
       if (input.method !== "github" && input.method !== "token") throw new Error("请选择授权方式");
-      if (!this.#persist || !this.#config) throw new Error("只读模式不能注销或重新注册");
+      if (!this.#persist || !this.#config) throw new Error(`只读模式不能${title}`);
       const rt = this.#rts.get(input.id);
       if (!rt?.meta) throw new Error("实例不存在，请刷新后重试");
       if (rt.currentJob) throw new Error("实例正在执行作业，请等待完成后再操作");
-      if (rt.external) throw new Error("请先停止外部终端或系统服务中的 runner，再操作");
       if (rt.processState === "starting" || rt.processState === "stopping") throw new Error("实例正在切换状态，请稍后重试");
+      const target = parseRunnerTarget(rt.meta.gitHubUrl ?? "");
+      if (moving) {
+        const agentId = rt.meta.agentId;
+        if (!rt.meta.configured || !agentId || !Number.isSafeInteger(agentId) || agentId < 1) throw new Error("实例未注册或缺少有效的 Runner ID");
+        if (target.kind !== "organization") throw new Error("只有组织级 runner 支持切换分组");
+        if (input.method !== "github") throw new Error("切换分组需要 GitHub 设备授权");
+        const originalDir = await realpath(rt.dir);
+        const checkIdentity = async () => {
+          const current = await readRunnerMeta(rt.dir);
+          if (await realpath(rt.dir) !== originalDir || !current.configured || current.agentId !== agentId || current.gitHubUrl !== rt.meta?.gitHubUrl) {
+            throw new Error("授权期间 runner 注册配置发生变化，请刷新后重试");
+          }
+          if (rt.currentJob) throw new Error("授权期间实例开始执行作业，请等待完成后重试");
+        };
+        const { runnerGroup } = await this.#authorize(target, controller.signal, { count: 1, move: { agentId, checkIdentity } });
+        if (!runnerGroup) throw new Error("GitHub 未确认分组变更");
+        const saved = this.#config.instances.find((item) => item.id === rt.id);
+        this.#config = upsertInstance(this.#config, {
+          ...saved, id: rt.id, dir: rt.dir, autoStart: rt.autoStart,
+          group: { agentId, targetUrl: target.url, name: runnerGroup },
+        });
+        let message = `已切换到分组 ${runnerGroup}`;
+        try { await saveConfig(this.#config); }
+        catch { message += "；本地分组记录保存失败，请以 GitHub 为准"; }
+        this.#runnerOperation.status = "ok";
+        this.#runnerOperation.message = message;
+        this.#task = { kind: input.action, status: "ok", message };
+        this.#authorization = { status: "cleared", message: "本次临时凭据已清理" };
+        return;
+      }
+      if (rt.external) throw new Error("请先停止外部终端或系统服务中的 runner，再操作");
       const saved = this.#config.instances.find((item) => item.id === rt.id)?.unregistered;
       if (removing && !rt.meta.configured) throw new Error("实例未注册，无需注销");
       if (!removing && (rt.meta.configured || !saved)) throw new Error("仅支持重新注册本工具保留的已注销实例");
       const entry = registerSpawn(rt.dir);
       const entryPath = isAbsolutePath(entry.file) ? entry.file : resolve(rt.dir, entry.file);
       if (!existsSync(entryPath)) throw new Error("安装文件已缺失，请重新下载分发包并添加实例；工作文件可继续保留");
-      const target = parseRunnerTarget(rt.meta.gitHubUrl ?? "");
+      let runnerGroup = removing ? undefined : registrationGroup(target, input.method, input.group);
       const originalDir = await realpath(rt.dir);
       const workFolder = rt.meta.workFolder ? resolve(rt.dir, rt.meta.workFolder) : "";
       if (removing && input.deleteLocalFiles === true) {
@@ -751,22 +846,12 @@ export class Fleet {
       if (!workFolder) throw new Error("实例缺少工作目录配置，请先检查 .runner");
       const retained = { name: rt.meta.agentName ?? rt.id, targetUrl: target.url, workFolder };
       if (input.method === "github") {
-        this.#authorization = { status: "requesting", message: "正在申请设备验证码…" };
-        this.#emit();
-        const tokens = await authorizeRunners({
-          clientId: githubClientId(), targetUrl: target.url, count: 1,
-          purpose: removing ? "remove" : "register", signal: controller.signal,
-          onCode: (code) => {
-            this.#authorization = { status: "waiting", ...code, message: `请确认${title}授权` };
-            this.#emit();
-          },
-          onAuthorized: () => {
-            this.#authorization = { status: "exchanging", message: `正在申请${title} Token…` };
-            this.#emit();
-          },
+        const auth = await this.#authorize(target, controller.signal, {
+          count: 1, removing,
         });
-        token = tokens[0] ?? "";
-        tokens.fill("");
+        token = auth.tokens[0] ?? "";
+        auth.tokens.fill("");
+        runnerGroup = auth.runnerGroup ?? runnerGroup;
       } else {
         token = input.token.trim();
       }
@@ -803,7 +888,7 @@ export class Fleet {
         rt.lastError = null;
         this.#config = upsertInstance(this.#config, { id: rt.id, dir: rt.dir, autoStart: false, unregistered: retained });
       } else {
-        registration = { dir: rt.dir, name: retained.name, orgUrl: target.url, workFolder, token, labels: "", packagePath: null, reusePackage: true };
+        registration = { dir: rt.dir, name: retained.name, orgUrl: target.url, workFolder, token, labels: "", packagePath: null, reusePackage: true, runnerGroup };
         const result = await registerRunner(registration, [], progress);
         if (!result.ok) throw new Error(result.error ?? "重新注册失败");
         rt.meta = await readRunnerMeta(rt.dir);
@@ -833,7 +918,7 @@ export class Fleet {
       this.#task = { kind: input.action, status: "ok", message: this.#runnerOperation.message };
       this.#authorization = { status: "cleared", message: "本次临时凭据已清理" };
     } catch (error) {
-      const message = controller.signal.aborted ? "授权已取消，未执行注销或重新注册" : error instanceof Error ? error.message : String(error);
+      const message = controller.signal.aborted ? `授权已取消，未执行${title}` : error instanceof Error ? error.message : String(error);
       const detail = removed ? `GitHub 已注销，但本地清理或记录保存未完成：${message}。请打开目录检查剩余文件，无需再次注销` : message;
       this.#runnerOperation.status = "error";
       this.#runnerOperation.message = detail;
@@ -906,10 +991,10 @@ export class Fleet {
     let changed = false;
     for (const dir of dirs) {
       try {
-        if (this.#operationId === instanceIdOf(dir)) continue;
+        if (this.#operationId === instanceIdOf(dir) || this.#installing === instanceIdOf(dir)) continue;
         const rt = this.#ensureRt(dir, true);
         const meta = await readRunnerMeta(dir);
-        if (this.#operationId === rt.id) continue;
+        if (this.#operationId === rt.id || this.#installing === rt.id) continue;
         rt.meta = meta;
         const cfgAuto = config.instances.find((i) => i.dir === dir || i.id === rt.id);
         if (!rt.meta.configured && cfgAuto?.unregistered) {
@@ -1080,15 +1165,18 @@ export class Fleet {
   }
 
   #view(rt: Rt): InstanceView {
+    const config = this.#config?.instances.find((item) => item.id === rt.id);
+    const group = config?.group;
     return {
       id: rt.id,
       dir: rt.dir,
       name: rt.meta?.agentName ?? rt.id,
       agentId: rt.meta?.agentId ?? null,
       orgUrl: rt.meta?.gitHubUrl ?? null,
+      runnerGroup: group && group.agentId === rt.meta?.agentId && group.targetUrl === rt.meta.gitHubUrl?.replace(/\/$/, "") ? group.name : rt.meta?.poolName,
       workFolder: rt.meta?.workFolder ? resolve(rt.dir, rt.meta.workFolder) : null,
       configured: rt.meta?.configured ?? false,
-      unregistered: !rt.meta?.configured && Boolean(this.#config?.instances.find((item) => item.id === rt.id)?.unregistered),
+      unregistered: !rt.meta?.configured && Boolean(config?.unregistered),
       processState: rt.processState,
       connectionState: rt.connectionState,
       external: rt.external,

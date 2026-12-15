@@ -50,6 +50,36 @@ beforeEach(async () => {
 afterEach(async () => { await fleet.destroy(); await rm(dir, { recursive: true, force: true }); });
 
 describe("注销及原目录复用", () => {
+  it("仓库级 runner 拒绝切换分组", async () => {
+    await fleet.operateRunner(input("move-group"));
+    expect(fleet.snapshot().runnerOperation?.message).toContain("组织级");
+    expect(authorizeRunners).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("原地切换分组，提交前复核 Runner 身份，配置变更=%s", async (replaced) => {
+    await fleet.destroy();
+    const org = { ...metadata, gitHubUrl: "https://github.com/acme", poolName: "Default" };
+    await writeFile(join(dir, ".runner"), JSON.stringify(org));
+    config.instances[0]!.autoStart = true;
+    fleet = new Fleet();
+    await fleet.boot({ autoStart: false });
+    vi.mocked(authorizeRunners).mockImplementation(async ({ group }) => {
+      if (replaced) await writeFile(join(dir, ".runner"), JSON.stringify({ ...org, agentId: 43 }));
+      await group!.move!.checkIdentity();
+      group!.onApplied({ id: 7, name: "Build", visibility: "private", allowsPublic: false, isDefault: false });
+      return [];
+    });
+    await fleet.operateRunner(input("move-group"));
+    expect(vi.mocked(authorizeRunners).mock.calls[0]![0].group?.move?.agentId).toBe(42);
+    expect(registerRunner).not.toHaveBeenCalled();
+    expect(unregisterRunner).not.toHaveBeenCalled();
+    expect(await readFile(join(dir, "_work", "keep.txt"), "utf8")).toBe("WORK");
+    expect(fleet.snapshot().runnerOperation?.status).toBe(replaced ? "error" : "ok");
+    expect(config.instances[0]?.group?.name).toBe(replaced ? undefined : "Build");
+    expect(fleet.view(instanceIdOf(dir))).toMatchObject({ runnerGroup: replaced ? "Default" : "Build", autoStart: true });
+    if (!replaced) expect(JSON.parse(await readFile(join(dir, ".runner"), "utf8"))).toEqual(org);
+  });
+
   it("作业中不申请授权，不强停作业", async () => {
     tail.onLines!(["2026-10-31 00:00:00Z: Running job: test-build"]);
     await fleet.operateRunner(input());
