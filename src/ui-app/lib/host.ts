@@ -11,6 +11,8 @@ export type InstanceView = Omit<DomainInstanceView, "log">;
 export interface PackageInfo {
   path: string;
   name: string;
+  source?: string;
+  sourceId?: string;
   sizeBytes: number;
   mtimeMs: number;
   compatible: boolean;

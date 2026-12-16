@@ -28,7 +28,11 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
   const [group, setGroup] = useState<RegistrationGroup>();
   const [clientId, setClientId] = useState(defaults?.clientId ?? "");
   const [token, setToken] = useState("");
-  const [packagePath, setPackagePath] = useState(() => summary?.download && ["running", "paused", "cancelling"].includes(summary.download.status) ? "" : summary?.packages.find((pkg) => pkg.compatible)?.path ?? "");
+  const [packagePath, setPackagePath] = useState(() => {
+    if (summary?.download && ["running", "paused", "cancelling"].includes(summary.download.status)) return "";
+    const compatible = summary?.packages.filter((pkg) => pkg.compatible) ?? [];
+    return compatible.length === 1 ? compatible[0]!.path : "";
+  });
   const [labels, setLabels] = useState("");
   const [stage, setStage] = useState<"configure" | "progress">(summary?.task.status === "running" ? "progress" : "configure");
   const [error, setError] = useState<string | null>(null);
@@ -114,8 +118,8 @@ export function RegisterDialog({ open, onOpenChange, summary }: {
           {stage === "configure" ? (
             <div className="space-y-6">
               {store.demo && <p className="text-xs text-warn">浏览器演示：不会请求 GitHub 或创建真实 runner。</p>}
-              <Field id={`${id}-target`} label="GitHub 组织或仓库" hint={method === "token" ? "地址必须与签发注册 Token 的组织或仓库一致。" : chooseGroup ? "授权后可选择该组织的已有分组或新建分组。" : "填写完整地址；这一批实例将注册到同一目标。"}>
-                <Input id={`${id}-target`} value={targetUrl} onChange={(event) => { setTargetUrl(event.target.value); setGroup(undefined); setToken(""); }} placeholder="https://github.com/你的组织" autoComplete="off" spellCheck={false} />
+              <Field id={`${id}-target`} label="GitHub 组织或仓库" hint={method === "token" ? "可填名称或地址，且必须与签发注册 Token 的目标一致。" : chooseGroup ? "授权后可选择该组织的已有分组或新建分组。" : "可直接填组织名（如 jixoai）或仓库名（如 jixoai/gh-runner）。"}>
+                <Input id={`${id}-target`} value={targetUrl} onChange={(event) => { setTargetUrl(event.target.value); setGroup(undefined); setToken(""); }} placeholder="组织名或 owner/repository" autoComplete="off" spellCheck={false} />
               </Field>
               <RunnerPackagePicker summary={summary} value={selectedPkg} onValueChange={setPackagePath} />
               <section aria-labelledby={`${id}-instances`}>

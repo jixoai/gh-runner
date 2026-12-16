@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const io = vi.hoisted(() => ({ exec: vi.fn() }));
 vi.mock("node:child_process", async (original) => {
@@ -7,7 +10,7 @@ vi.mock("node:child_process", async (original) => {
 });
 vi.mock("../src/platform.ts", () => ({ IS_WIN: false }));
 
-import { processStartedAt } from "../src/discover.ts";
+import { processStartedAt, readRunnerVersion } from "../src/discover.ts";
 
 beforeEach(() => { vi.clearAllMocks(); });
 
@@ -27,5 +30,21 @@ describe("POSIX process start time", () => {
   it("无法读取进程时返回 null", async () => {
     io.exec.mockRejectedValue(new Error("No such process"));
     expect(await processStartedAt(1234)).toBeNull();
+  });
+});
+
+describe("Runner runtime version", () => {
+  it("读取最新 Runner 诊断日志的启动版本", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runner-version-"));
+    const diag = join(root, "_diag");
+    await mkdir(diag);
+    const older = join(diag, "Runner_older.log");
+    const latest = join(diag, "Runner_latest.log");
+    await writeFile(older, "Current runner version: '2.338.0'\n");
+    await writeFile(latest, "Current runner version: '2.339.0'\n");
+    await utimes(older, new Date(1000), new Date(1000));
+    await utimes(latest, new Date(2000), new Date(2000));
+    try { expect(await readRunnerVersion(root)).toBe("2.339.0"); }
+    finally { await rm(root, { recursive: true, force: true }); }
   });
 });

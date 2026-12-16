@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { checkedMirrorRequest, downloadTemplateError, packageDownloadUrl } from "../src/download-source.ts";
+import { checkedMirrorRequest, downloadTemplateError, packageDownloadUrl, parseRunnerPackageUrl } from "../src/download-source.ts";
 import type { ReleaseInfo } from "../src/types.ts";
 
 const release: ReleaseInfo = {
@@ -48,5 +48,24 @@ describe("可信加速源模板", () => {
     const request = vi.fn<typeof fetch>().mockImplementation(async () => new Response(null, { status: 302, headers: { location: "/archive" } }));
     await expect(checkedMirrorRequest(request)("https://mirror.test/archive")).rejects.toThrow("次数过多");
     expect(request).toHaveBeenCalledTimes(9);
+  });
+});
+
+describe("Runner 包直链", () => {
+  it("从第三方 GitHub Release 链接识别平台、版本和仓库来源", () => {
+    expect(parseRunnerPackageUrl("https://github.com/canonical/github-actions-runner/releases/download/v2.339.0/actions-runner-linux-arm64-2.339.0.tar.gz")).toMatchObject({
+      target: "linux-arm64",
+      version: "2.339.0",
+      assetName: "actions-runner-linux-arm64-2.339.0.tar.gz",
+      githubRelease: { owner: "canonical", repo: "github-actions-runner", tag: "v2.339.0" },
+    });
+  });
+
+  it.each([
+    "http://github.com/canonical/release/download/v2.339.0/actions-runner-linux-arm64-2.339.0.tar.gz",
+    "https://example.com/runner.tar.gz",
+    "https://github.com/canonical/release/download/v2.339.0/actions-runner-win-x64-2.339.0.tar.gz",
+  ])("拒绝不安全或与平台不符的直链 %s", (url) => {
+    expect(() => parseRunnerPackageUrl(url)).toThrow();
   });
 });

@@ -6,5 +6,6 @@ export default defineConfig({
     fileParallelism: false,
     testTimeout: 60_000,
     hookTimeout: 30_000,
+    exclude: ["**/node_modules/**", "**/.delta/**"],
   },
 });

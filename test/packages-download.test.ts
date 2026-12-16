@@ -27,6 +27,7 @@ let invalidRange: boolean;
 let hangMetadata: boolean;
 let hangHeaders: boolean;
 let truncate: boolean;
+let failThirdPartyMetadata: boolean;
 let mirrors: { url: string; headers: Headers }[];
 const content = Buffer.alloc(256 * 1024, "runner archive");
 const sessions = new Set<ServerResponse>();
@@ -36,7 +37,7 @@ beforeEach(async () => {
   isolated.root = await mkdtemp(join(tmpdir(), "runner-download-"));
   states = []; jobs = []; pending = []; ranges = [];
   mirrors = [];
-  ignoreRange = false; invalidRange = false; hangMetadata = false; hangHeaders = false; truncate = false;
+  ignoreRange = false; invalidRange = false; hangMetadata = false; hangHeaders = false; truncate = false; failThirdPartyMetadata = false;
   server = createServer((request, response) => {
     sessions.add(response);
     response.on("close", () => sessions.delete(response));
@@ -62,6 +63,12 @@ beforeEach(async () => {
   release = { version: "2.340.0", tag: "v2.340.0", assetName: assetNameFor("2.340.0"), url: `http://127.0.0.1:${address.port}/runner`, sizeBytes: content.length };
   const realFetch = globalThis.fetch;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    if (String(input) === "https://api.github.com/repos/canonical/github-actions-runner/releases/tags/v2.339.0") {
+      if (failThirdPartyMetadata) return new Response("rate limited", { status: 403 });
+      const name = "actions-runner-linux-arm64-2.339.0.tar.gz";
+      return Response.json({ tag_name: "v2.339.0", assets: [{ name, browser_download_url: `https://github.com/canonical/github-actions-runner/releases/download/v2.339.0/${name}`, size: content.length, digest: `sha256:${createHash("sha256").update(content).digest("hex")}` }] });
+    }
+    if (String(input).startsWith("https://github.com/canonical/github-actions-runner/releases/download/")) return realFetch(release.url, init);
     if (String(input).includes("api.github.com")) {
       if (hangMetadata) {
         return new Promise<Response>((_resolve, reject) => {
@@ -92,8 +99,8 @@ afterEach(async () => {
   await rm(isolated.root, { recursive: true, force: true });
 });
 
-function start(sourceTemplate = "", selection?: RunnerPackageSelection) {
-  const job = new PackageDownload((state) => states.push(state), sourceTemplate, selection);
+function start(sourceTemplate = "", selection?: RunnerPackageSelection, packageUrl = "") {
+  const job = new PackageDownload((state) => states.push(state), sourceTemplate, selection, packageUrl);
   jobs.push(job);
   const done = job.run();
   pending.push(done);
@@ -105,6 +112,37 @@ async function progressed() {
 }
 
 describe("runner 分发包下载控制", () => {
+  it("下载第三方 GitHub Release 附件并和同版本官方包分开缓存", async () => {
+    const name = "actions-runner-linux-arm64-2.339.0.tar.gz";
+    const link = `https://github.com/canonical/github-actions-runner/releases/download/v2.339.0/${name}`;
+    const { done } = start("", { target: "linux-arm64", version: "latest" }, link);
+    const thirdParty = await done;
+    expect(thirdParty).toBeTruthy();
+    expect(states.at(-1)?.source).toContain("GitHub Release · canonical/github-actions-runner");
+    expect(await readFile(thirdParty!)).toEqual(content);
+
+    release = { ...release, version: "2.339.0", tag: "v2.339.0", assetName: name, sha256: createHash("sha256").update(content).digest("hex") };
+    const official = await start("", { target: "linux-arm64", version: "2.339.0" }).done;
+    expect(official).toBeTruthy();
+    expect(official).not.toBe(thirdParty);
+    const cached = await import("../src/packages.ts").then(({ listPackages }) => listPackages([]));
+    expect(cached.filter((pkg) => pkg.name === name).map((pkg) => pkg.source).sort()).toEqual([
+      "GitHub Release · canonical/github-actions-runner",
+      "GitHub 官方",
+    ]);
+  });
+
+  it("第三方 GitHub API 限流时仍直接下载用户提供的 Release 附件链接", async () => {
+    failThirdPartyMetadata = true;
+    const name = "actions-runner-linux-arm64-2.339.0.tar.gz";
+    const link = `https://github.com/canonical/github-actions-runner/releases/download/v2.339.0/${name}`;
+    const { done } = start("", { target: "linux-arm64", version: "latest" }, link);
+    const path = await done;
+    expect(path).toBeTruthy();
+    expect(await readFile(path!)).toEqual(content);
+    expect(states.at(-1)?.source).toContain("来源未提供 SHA-256");
+  });
+
   it("指定其他平台和版本后暂停续传，仍下载同一资产并发布完成路径", async () => {
     release = { ...release, version: "2.338.2", tag: "v2.338.2", assetName: "actions-runner-win-arm64-2.338.2.zip", sha256: createHash("sha256").update(content).digest("hex") };
     const { job, done } = start("https://mirror.test/v{version}/{asset}", { target: "win-arm64", version: "v2.338.2" });

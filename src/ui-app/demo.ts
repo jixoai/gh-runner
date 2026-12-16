@@ -7,13 +7,16 @@ import { store, type UiCommand } from "./lib/host";
 import type { FleetTask, RunnerGroup } from "../types.ts";
 import { parseRunnerTarget } from "../github-target.ts";
 import type { AuthorizationState, ConnectionState, DownloadState, RegistrationBatchState, RunnerOperationState, RunnerOperationRequest } from "../types.ts";
-import { downloadTemplateError } from "../download-source.ts";
+import { directRunnerPackageUrlError, downloadTemplateError, parseRunnerPackageUrl } from "../download-source.ts";
 import { resolvePackageSelection, runnerPackageName } from "../runner-package.ts";
 
 interface DemoInstance {
   id: string;
   dir: string;
   name: string;
+  runnerVersion?: string;
+  packageVersion?: string;
+  packageSource?: string;
   agentId: number | null;
   orgUrl: string | null;
   runnerGroup?: string;
@@ -37,6 +40,9 @@ const mk = (id: string, name: string, over: Partial<DemoInstance>): DemoInstance
   id,
   dir: `/Volumes/bnqkl/Users/kzf/actions-runner${name === "mac-ext-01" ? "" : name.slice(-2)}`,
   name,
+  runnerVersion: "2.338.1",
+  packageVersion: "2.338.1",
+  packageSource: "GitHub 官方",
   agentId: 99 + Number(name.slice(-2)) - 1,
   orgUrl: "https://github.com/jixoai",
   runnerGroup: "Default",
@@ -90,8 +96,9 @@ for (const inst of instances) inst.logTotal = inst.log.length;
 const logSent = new Map<string, number>();
 
 const packages = [
-  { path: "/Volumes/bnqkl/Users/kzf/actions-runner/actions-runner-osx-arm64-2.338.1.tar.gz", name: "actions-runner-osx-arm64-2.338.1.tar.gz", sizeBytes: 214 * 1024 * 1024, mtimeMs: now - 3600_000, compatible: true },
-  { path: "/Users/kzf/Downloads/actions-runner-win-x64-2.339.0.zip", name: "actions-runner-win-x64-2.339.0.zip", sizeBytes: 198 * 1024 * 1024, mtimeMs: now - 86_400_000, compatible: false },
+  { path: "/Volumes/bnqkl/Users/kzf/actions-runner/actions-runner-osx-arm64-2.338.1.tar.gz", name: "actions-runner-osx-arm64-2.338.1.tar.gz", source: "GitHub 官方", sourceId: "official", sizeBytes: 214 * 1024 * 1024, mtimeMs: now - 3600_000, compatible: true },
+  { path: "/Users/kzf/Library/Application Support/gh-runner/packages/github-release-canonical/actions-runner-osx-arm64-2.339.0.tar.gz", name: "actions-runner-osx-arm64-2.339.0.tar.gz", source: "GitHub Release · canonical/github-actions-runner", sourceId: "github-release-canonical-github-actions-runner", sizeBytes: 216 * 1024 * 1024, mtimeMs: now - 1800_000, compatible: true },
+  { path: "/Users/kzf/Downloads/actions-runner-win-x64-2.339.0.zip", name: "actions-runner-win-x64-2.339.0.zip", source: "本地导入", sourceId: "local-import", sizeBytes: 198 * 1024 * 1024, mtimeMs: now - 86_400_000, compatible: false },
 ];
 let download: DownloadState | null = null;
 let downloadTimer: ReturnType<typeof setInterval> | null = null;
@@ -320,23 +327,28 @@ export const demoHost = {
     }
     if (cmd.type === "download-latest") {
       if (download && ["running", "paused", "cancelling"].includes(download.status)) return;
-      const problem = downloadTemplateError(cmd.sourceTemplate ?? "");
+      const problem = cmd.packageUrl ? directRunnerPackageUrlError(cmd.packageUrl) : downloadTemplateError(cmd.sourceTemplate ?? "");
       if (problem) {
         download = { status: "error", pct: 0, message: problem };
         sink();
         return;
       }
       let selection;
-      try { selection = resolvePackageSelection(cmd.selection, "osx-arm64"); }
+      let direct;
+      try {
+        direct = cmd.packageUrl ? parseRunnerPackageUrl(cmd.packageUrl) : undefined;
+        selection = resolvePackageSelection(direct ? { target: direct.target, version: direct.version } : cmd.selection, "osx-arm64");
+      }
       catch (error) {
         download = { status: "error", pct: 0, message: error instanceof Error ? error.message : String(error) };
         sink();
         return;
       }
-      const name = runnerPackageName(selection.target, selection.version === "latest" ? "2.340.0" : selection.version);
-      const path = `/Users/kzf/Library/Application Support/gh-runner/packages/${name}`;
+      const name = direct?.assetName ?? runnerPackageName(selection.target, selection.version === "latest" ? "2.340.0" : selection.version);
+      const sourceLabel = direct?.githubRelease ? `GitHub Release · ${direct.githubRelease.owner}/${direct.githubRelease.repo}` : direct ? `HTTPS 直链 · ${new URL(direct.url).hostname}` : cmd.sourceTemplate?.trim() ? `自定义加速源 · ${new URL(cmd.sourceTemplate).hostname}` : "GitHub 官方";
+      const path = `/Users/kzf/Library/Application Support/gh-runner/packages/${sourceLabel.toLowerCase().replace(/[^a-z0-9]+/g, "-")}/${name}`;
       const compatible = selection.target === "osx-arm64";
-      download = { status: "running", pct: 0, message: `下载 ${name}（演示）`, network: "系统代理 · HTTPS 127.0.0.1:7890 · HTTP 127.0.0.1:7890（演示）", source: cmd.sourceTemplate?.trim() ? "自定义加速源 · 官方 SHA-256 校验（演示）" : "GitHub 官方（演示）" };
+      download = { status: "running", pct: 0, message: `下载 ${name}（演示）`, network: "系统代理 · HTTPS 127.0.0.1:7890 · HTTP 127.0.0.1:7890（演示）", source: `${sourceLabel}（演示）` };
       let pct = 0;
       downloadTimer = setInterval(() => {
         if (download?.status !== "running") return;
@@ -348,10 +360,16 @@ export const demoHost = {
           download = { status: "ok", pct: 100, message: `已下载 ${name}（演示）`, packagePath: path };
           const existing = packages.findIndex((pkg) => pkg.path === path);
           if (existing >= 0) packages.splice(existing, 1);
-          packages.unshift({ path, name, sizeBytes: 221 * 1024 * 1024, mtimeMs: Date.now(), compatible });
+          packages.unshift({ path, name, source: sourceLabel, sourceId: sourceLabel.toLowerCase().replace(/[^a-z0-9]+/g, "-"), sizeBytes: 221 * 1024 * 1024, mtimeMs: Date.now(), compatible });
         }
         sink();
       }, 400);
+    }
+    if (cmd.type === "delete-package-source") {
+      const matches = packages.filter((pkg) => pkg.sourceId === cmd.sourceId);
+      for (const pkg of matches) packages.splice(packages.indexOf(pkg), 1);
+      sink();
+      return;
     }
     if (cmd.type === "pause-download" && download?.status === "running") {
       download = { ...download, status: "paused", message: "已暂停；继续时优先断点续传，服务器不支持时重新下载（演示）" };
@@ -365,7 +383,7 @@ export const demoHost = {
       download = { ...download, status: "cancelled", message: "已取消，未完成的下载已清理（演示）" };
     }
     if (cmd.type === "import-package") {
-      packages.unshift({ path: "/Users/kzf/Downloads/actions-runner-osx-arm64-2.341.0.tar.gz", name: "actions-runner-osx-arm64-2.341.0.tar.gz", sizeBytes: 223 * 1024 * 1024, mtimeMs: Date.now(), compatible: true });
+      packages.unshift({ path: "/Users/kzf/Downloads/actions-runner-osx-arm64-2.341.0.tar.gz", name: "actions-runner-osx-arm64-2.341.0.tar.gz", source: "本地导入", sourceId: "local-import", sizeBytes: 223 * 1024 * 1024, mtimeMs: Date.now(), compatible: true });
     }
     if (cmd.type === "register") {
       task.kind = "register";

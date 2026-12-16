@@ -7,7 +7,7 @@
  * 2. 通过 ps+lsof 探测 Runner.Listener 进程与其 cwd，识别"外部在跑"的实例。
  */
 
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join, win32 } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -55,6 +55,29 @@ export async function readRunnerMeta(dir: string): Promise<RunnerMeta> {
       configured: false,
     };
   }
+}
+
+/** Read the current version from the newest runner diagnostic log's startup record. */
+export async function readRunnerVersion(dir: string): Promise<string | null> {
+  let entries: string[];
+  try { entries = (await readdir(join(dir, "_diag"))).filter((name) => name.startsWith("Runner_") && name.endsWith(".log")); }
+  catch { return null; }
+  const candidates = await Promise.all(entries.map(async (name) => {
+    const path = join(dir, "_diag", name);
+    try { return { path, mtimeMs: (await stat(path)).mtimeMs }; }
+    catch { return null; }
+  }));
+  const latest = candidates.filter((entry): entry is { path: string; mtimeMs: number } => entry !== null).sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
+  if (!latest) return null;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(latest.path, "r");
+    const size = Math.min(512 * 1024, (await handle.stat()).size);
+    const buffer = Buffer.alloc(size);
+    await handle.read(buffer, 0, size, 0);
+    return /Current runner version:\s*['"]?(\d+\.\d+\.\d+)/i.exec(buffer.toString("utf8"))?.[1] ?? null;
+  } catch { return null; }
+  finally { await handle?.close().catch(() => {}); }
 }
 
 /** 扫描父目录集合，返回含 .runner 的一层子目录（绝对路径）。 */

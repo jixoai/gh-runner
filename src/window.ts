@@ -461,7 +461,7 @@ export class UiHost {
         break;
       }
       case "download-latest": {
-        void this.fleet.downloadLatest(cmd.sourceTemplate, cmd.selection);
+        void this.fleet.downloadLatest(cmd.sourceTemplate, cmd.selection, cmd.packageUrl);
         break;
       }
       case "pause-download": {
@@ -480,6 +480,10 @@ export class UiHost {
         // 系统文件选择对话框（ext-dialog）；取消返回 null。
         const picked = await this.pickPackageFile();
         if (picked) await this.fleet.importPackage(picked);
+        break;
+      }
+      case "delete-package-source": {
+        void this.fleet.deletePackageSource(cmd.sourceId).catch((error) => this.fleet.reportPickerFailure("删除安装包来源", error));
         break;
       }
       case "import-runner-dir": {

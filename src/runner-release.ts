@@ -1,6 +1,8 @@
 import { ARCH, PLATFORM } from "./platform.ts";
 import { recommendedRunnerTarget, resolvePackageSelection, runnerPackageName, type RunnerPackageSelection } from "./runner-package.ts";
 import type { ReleaseInfo } from "./types.ts";
+import type { RunnerPackageTarget } from "./runner-package.ts";
+import type { DirectRunnerPackageUrl } from "./download-source.ts";
 
 const RELEASE_API = "https://api.github.com/repos/actions/runner/releases";
 const RELEASE_PAGE = "https://github.com/actions/runner/releases";
@@ -12,6 +14,68 @@ export function releaseChecksum(text: string, assetName: string): string | undef
   const after = new RegExp(`(?:^|\\s)${asset}\\s+([a-f0-9]{64})(?=\\s|$)`, "im").exec(plain);
   const before = new RegExp(`(?:^|\\s)([a-f0-9]{64})\\s+\\*?${asset}(?=\\s|$)`, "im").exec(plain);
   return (after?.[1] ?? before?.[1])?.toLowerCase();
+}
+
+/** 读取第三方 GitHub release 的对应 Runner 资产信息。 */
+export async function fetchGitHubReleaseAsset(
+  release: NonNullable<DirectRunnerPackageUrl["githubRelease"]>,
+  target: RunnerPackageTarget,
+  requestedVersion: string | undefined,
+  signal?: AbortSignal,
+  request = fetch,
+): Promise<ReleaseInfo> {
+  if (!/^[\w.-]+$/.test(release.owner) || !/^[\w.-]+$/.test(release.repo) || !release.tag || release.tag.length > 200) {
+    throw new Error("GitHub Release 链接格式无效");
+  }
+  const apiUrl = `https://api.github.com/repos/${encodeURIComponent(release.owner)}/${encodeURIComponent(release.repo)}/releases/tags/${encodeURIComponent(release.tag)}`;
+  const response = await request(apiUrl, {
+    headers: { ...HEADERS, Accept: "application/vnd.github+json" },
+    signal: requestSignal(signal),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(response.status === 404
+      ? `找不到 GitHub Release ${release.owner}/${release.repo} · ${release.tag}`
+      : `读取 GitHub Release 失败：HTTP ${response.status}`);
+  }
+  const body = await response.json() as {
+    tag_name?: string;
+    body?: string;
+    assets?: { name: string; browser_download_url: string; size: number; digest?: string | null }[];
+  };
+  if (body.tag_name !== release.tag || !Array.isArray(body.assets)) throw new Error("GitHub Release 响应与链接不一致");
+  const escapedTarget = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const assetPattern = new RegExp(`^actions-runner-${escapedTarget}-(\\d+\\.\\d+\\.\\d+)\\.${target.startsWith("win-") ? "zip" : "tar\\.gz"}$`);
+  const candidates = body.assets.flatMap((asset) => {
+    const match = assetPattern.exec(asset.name);
+    return match ? [{ asset, version: match[1]! }] : [];
+  });
+  const tagVersion = /^v?(\d+\.\d+\.\d+)$/.exec(body.tag_name)?.[1];
+  const version = requestedVersion && requestedVersion !== "latest"
+    ? requestedVersion
+    : tagVersion && candidates.some((candidate) => candidate.version === tagVersion)
+      ? tagVersion
+      : candidates.length === 1 ? candidates[0]!.version : undefined;
+  if (!version) throw new Error(`Release ${release.owner}/${release.repo} 中找不到唯一的 ${target} Runner 安装包`);
+  const candidate = candidates.find((item) => item.version === version);
+  if (!candidate) throw new Error(`Release ${release.owner}/${release.repo} 没有 ${target} · ${version} 安装包`);
+  let assetUrl: URL;
+  try { assetUrl = new URL(candidate.asset.browser_download_url); }
+  catch { throw new Error("GitHub Release 中的安装包链接无效"); }
+  const expectedAssetPath = `/${release.owner}/${release.repo}/releases/download/${encodeURIComponent(release.tag)}/${encodeURIComponent(candidate.asset.name)}`;
+  if (assetUrl.protocol !== "https:" || assetUrl.hostname !== "github.com" || assetUrl.username || assetUrl.password || assetUrl.pathname !== expectedAssetPath) {
+    throw new Error("GitHub Release 返回了不安全的安装包链接");
+  }
+  return {
+    tag: body.tag_name,
+    version,
+    assetName: candidate.asset.name,
+    url: assetUrl.href,
+    sizeBytes: candidate.asset.size,
+    sha256: /^sha256:([a-f0-9]{64})$/i.exec(candidate.asset.digest ?? "")?.[1]?.toLowerCase()
+      ?? releaseChecksum(body.body ?? "", candidate.asset.name),
+    metadataSource: `GitHub Release ${release.owner}/${release.repo} · ${body.tag_name}`,
+  };
 }
 
 function requestSignal(signal?: AbortSignal): AbortSignal {

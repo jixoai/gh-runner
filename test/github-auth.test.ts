@@ -245,6 +245,9 @@ describe("组织 Runner 分组", () => {
 describe("runner 注册目标", () => {
   it("区分组织和仓库，设置链接由目标生成", () => {
     expect(parseRunnerTarget(" https://github.com/acme/ ")).toMatchObject({ kind: "organization", name: "acme", settingsUrl: "https://github.com/organizations/acme/settings/actions/runners/new" });
+    expect(parseRunnerTarget("jixoai")).toMatchObject({ kind: "organization", name: "jixoai", url: "https://github.com/jixoai" });
+    expect(parseRunnerTarget("github.com/jixoai")).toMatchObject({ kind: "organization", name: "jixoai", url: "https://github.com/jixoai" });
+    expect(parseRunnerTarget("jixoai/gh-runner")).toMatchObject({ kind: "repository", name: "jixoai/gh-runner" });
     expect(parseRunnerTarget("https://github.com/acme/repo")).toMatchObject({ kind: "repository", apiPath: "/repos/acme/repo/actions/runners/registration-token" });
   });
   it.each(["http://github.com/acme", "https://evil.test/acme", "https://github.com/acme/repo/settings", "https://user:password@github.com/acme", "https://github.com/acme?token=x", "https://github.com/"])("拒绝向不受信任目标授权：%s", (target) => {

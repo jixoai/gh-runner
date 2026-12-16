@@ -13,7 +13,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { homedir, hostname } from "node:os";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { realpath, rm } from "node:fs/promises";
+import { realpath, rm, rmdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { DirTail } from "./tailer.ts";
 import { normalizeLine, parseConnectionLine, parseConsoleLine, stripDiagPrefix } from "./logparse.ts";
@@ -25,6 +25,7 @@ import {
   pidIdentity,
   processStartedAt,
   readRunnerMeta,
+  readRunnerVersion,
   type RunnerMeta,
 } from "./discover.ts";
 import {
@@ -41,6 +42,8 @@ import type { GroupAction } from "./github-groups.ts";
 import {
   listPackages,
   PackageDownload,
+  packagesDir,
+  removePackageSourceMetadata,
   type DownloadState,
 } from "./packages.ts";
 import { ARCH, PLATFORM, isAbsolutePath, registerSpawn } from "./platform.ts";
@@ -85,6 +88,10 @@ function pathContains(parent: string, child: string): boolean {
   return child === parent || child.startsWith(`${parent}/`);
 }
 
+function runnerVersionFromLine(line: string): string | undefined {
+  return /Current runner version:\s*['"]?(\d+\.\d+\.\d+)/i.exec(line)?.[1];
+}
+
 function registrationGroup(target: RunnerTarget, method: string, group?: RegistrationGroup): string | undefined {
   if (!group) return;
   if (target.kind !== "organization") throw new Error("只有组织级 runner 支持分组");
@@ -105,6 +112,10 @@ interface Rt {
   dir: string;
   meta: RunnerMeta | null;
   processState: ProcessState;
+  runnerVersion: string | undefined;
+  packageVersion: string | undefined;
+  packageSource: string | undefined;
+  versionLookupStarted: boolean;
   connectionState: ConnectionState;
   connectionSinceMs: number;
   connectionUpdatedMs: number;
@@ -236,13 +247,13 @@ export class Fleet {
   }
 
   /** 下载 actions/runner 最新平台的包（进度写入 snapshot.download，完成后刷新清单）。 */
-  downloadLatest(sourceTemplate = "", selection?: RunnerPackageSelection): Promise<void> {
+  downloadLatest(sourceTemplate = "", selection?: RunnerPackageSelection, packageUrl = ""): Promise<void> {
     if (this.#downloadPromise) return this.#downloadPromise;
     if (this.#downloadClearTimer) clearTimeout(this.#downloadClearTimer);
     const job = new PackageDownload((state) => {
       this.#download = state;
       this.#emitSoon();
-    }, sourceTemplate, selection);
+    }, sourceTemplate, selection, packageUrl);
     this.#downloadJob = job;
     this.#downloadPromise = (async () => {
       try {
@@ -276,6 +287,39 @@ export class Fleet {
       if (this.#persist) await saveConfig(this.#config);
     }
     await this.#refreshPackages();
+  }
+
+  async deletePackageSource(sourceId: string): Promise<{ packages: number; imports: number }> {
+    if (!this.#config) throw new Error("配置尚未加载");
+    if (this.#downloadPromise || this.#task.status === "running") throw new Error("当前有下载或注册任务，请完成后再删除来源");
+    const matches = this.#packages.filter((pkg) => pkg.sourceId === sourceId);
+    if (!matches.length) throw new Error("找不到该来源的 Runner 安装包");
+    if (sourceId === "local-import") {
+      const removed = new Set(matches.map((pkg) => pkg.path));
+      const count = removed.size;
+      this.#config.importedPackages = this.#config.importedPackages.filter((path) => !removed.has(path));
+      if (this.#persist) await saveConfig(this.#config);
+      await this.#refreshPackages();
+      return { packages: 0, imports: count };
+    }
+    const root = packagesDir();
+    for (const pkg of matches) {
+      const path = resolve(pkg.path);
+      const within = relative(root, path);
+      if (!within || within.startsWith("..") || isAbsolute(within)) throw new Error("安装包路径超出缓存目录，已停止删除");
+      await rm(path, { force: true });
+      await rm(`${path}.part`, { force: true });
+      await removePackageSourceMetadata(path);
+      const folder = dirname(path);
+      if (folder !== root) await rmdir(folder).catch(() => {});
+    }
+    const sourceFolder = join(root, sourceId);
+    const ownsSourceFolder = matches.some((pkg) => dirname(resolve(pkg.path)) === sourceFolder);
+    if (ownsSourceFolder && /^[a-z0-9][a-z0-9.-]{0,119}$/.test(sourceId)) {
+      await rm(sourceFolder, { recursive: true, force: true });
+    }
+    await this.#refreshPackages();
+    return { packages: matches.length, imports: 0 };
   }
 
   /** 页面加载完成后的主动重推（对齐 hello）。 */
@@ -538,11 +582,15 @@ export class Fleet {
       const id = instanceIdOf(result.runnerDir);
       const rt = this.#ensureRt(result.runnerDir, true);
       rt.meta = await readRunnerMeta(result.runnerDir);
+      const provenance = this.#packageProvenance(req.packagePath ?? "");
+      rt.packageVersion = provenance.packageVersion;
+      rt.packageSource = provenance.packageSource;
       if (this.#config) {
         this.#config = upsertInstance(this.#config, {
           id,
           dir: result.runnerDir,
           autoStart: false,
+          ...provenance,
         });
         await saveConfig(this.#config);
       }
@@ -702,8 +750,11 @@ export class Fleet {
           if (!result.ok) throw new Error(result.error ?? "注册失败");
           const rt = this.#ensureRt(result.runnerDir, true);
           rt.meta = await readRunnerMeta(result.runnerDir);
+          const provenance = this.#packageProvenance(input.packagePath);
+          rt.packageVersion = provenance.packageVersion;
+          rt.packageSource = provenance.packageSource;
           if (this.#config && this.#persist) {
-            this.#config = upsertInstance(this.#config, { id: rt.id, dir: rt.dir, autoStart: false });
+            this.#config = upsertInstance(this.#config, { id: rt.id, dir: rt.dir, autoStart: false, ...provenance });
             await saveConfig(this.#config);
           }
           await this.start(rt.id);
@@ -886,7 +937,8 @@ export class Fleet {
         rt.child = null;
         rt.autoStart = false;
         rt.lastError = null;
-        this.#config = upsertInstance(this.#config, { id: rt.id, dir: rt.dir, autoStart: false, unregistered: retained });
+        const previous = this.#config.instances.find((item) => item.id === rt.id);
+        this.#config = upsertInstance(this.#config, { ...previous, id: rt.id, dir: rt.dir, autoStart: false, unregistered: retained });
       } else {
         registration = { dir: rt.dir, name: retained.name, orgUrl: target.url, workFolder, token, labels: "", packagePath: null, reusePackage: true, runnerGroup };
         const result = await registerRunner(registration, [], progress);
@@ -894,7 +946,11 @@ export class Fleet {
         rt.meta = await readRunnerMeta(rt.dir);
         if (!rt.meta.configured) throw new Error("重新注册后未找到有效配置");
         rt.lastError = null;
-        this.#config = upsertInstance(this.#config, { id: rt.id, dir: rt.dir, autoStart: false });
+        const previous = this.#config.instances.find((item) => item.id === rt.id);
+        this.#config = upsertInstance(this.#config, {
+          id: rt.id, dir: rt.dir, autoStart: false,
+          packageVersion: previous?.packageVersion, packageSource: previous?.packageSource,
+        });
       }
       await saveConfig(this.#config);
       if (removing && input.deleteLocalFiles === true) {
@@ -961,6 +1017,10 @@ export class Fleet {
         dir,
         meta: null,
         processState: "stopped",
+        runnerVersion: undefined,
+        packageVersion: undefined,
+        packageSource: undefined,
+        versionLookupStarted: false,
         connectionState: "disconnected",
         connectionSinceMs: Date.now(),
         connectionUpdatedMs: 0,
@@ -989,6 +1049,7 @@ export class Fleet {
     const discovered = await discoverRunnerDirs(config.searchDirs);
     const dirs = new Set<string>([...discovered, ...config.instances.map((i) => i.dir)]);
     let changed = false;
+    const versionReads: Promise<void>[] = [];
     for (const dir of dirs) {
       try {
         if (this.#operationId === instanceIdOf(dir) || this.#installing === instanceIdOf(dir)) continue;
@@ -1001,8 +1062,23 @@ export class Fleet {
           rt.meta = { ...rt.meta, agentName: cfgAuto.unregistered.name, gitHubUrl: cfgAuto.unregistered.targetUrl, workFolder: cfgAuto.unregistered.workFolder };
         }
         rt.autoStart = cfgAuto?.autoStart ?? false;
+        rt.packageVersion = cfgAuto?.packageVersion;
+        rt.packageSource = cfgAuto?.packageSource ?? (meta.configured ? "GitHub 官方" : undefined);
+        if (meta.configured && !rt.versionLookupStarted) {
+          rt.versionLookupStarted = true;
+          versionReads.push(readRunnerVersion(dir).then((version) => {
+            if (!version || this.#destroyed || !this.#rts.has(rt.id) || rt.runnerVersion) return;
+            if (version !== rt.runnerVersion) {
+              rt.runnerVersion = version;
+              this.#emitSoon();
+            }
+          }));
+        }
         if (!cfgAuto && this.#persist) {
-          config.instances = upsertInstance(config, { id: rt.id, dir, autoStart: false }).instances;
+          config.instances = upsertInstance(config, { id: rt.id, dir, autoStart: false, packageSource: meta.configured ? "GitHub 官方" : undefined }).instances;
+          changed = true;
+        } else if (cfgAuto && meta.configured && !cfgAuto.packageSource && this.#persist) {
+          config.instances = upsertInstance(config, { ...cfgAuto, packageSource: "GitHub 官方" }).instances;
           changed = true;
         }
         if (!rt.tail) {
@@ -1014,10 +1090,13 @@ export class Fleet {
       }
     }
     if (changed && this.#persist) await saveConfig(config);
+    await Promise.all(versionReads);
   }
 
   #onDiagLines(rt: Rt, lines: string[]): void {
     for (const line of lines) {
+      const version = runnerVersionFromLine(line);
+      if (version) rt.runnerVersion = version;
       this.#applyDiagConnectionLine(rt, line);
       const event = parseConsoleLine(line);
       if (event) this.#applyJobEvent(rt, event);
@@ -1036,6 +1115,8 @@ export class Fleet {
   }
 
   #onManagedLine(rt: Rt, stream: "stdout" | "stderr", line: string): void {
+    const version = runnerVersionFromLine(line);
+    if (version) rt.runnerVersion = version;
     this.#applyConnectionLine(rt, line, Date.now());
     // 受管实例：stdout 即时回显；作业状态仍以 diag 为权威（归一化后去重避免双计）。
     const event = parseConsoleLine(line);
@@ -1171,6 +1252,9 @@ export class Fleet {
       id: rt.id,
       dir: rt.dir,
       name: rt.meta?.agentName ?? rt.id,
+      runnerVersion: rt.runnerVersion,
+      packageVersion: rt.packageVersion ?? config?.packageVersion,
+      packageSource: rt.packageSource ?? config?.packageSource ?? (rt.meta?.configured ? "GitHub 官方" : undefined),
       agentId: rt.meta?.agentId ?? null,
       orgUrl: rt.meta?.gitHubUrl ?? null,
       runnerGroup: group && group.agentId === rt.meta?.agentId && group.targetUrl === rt.meta.gitHubUrl?.replace(/\/$/, "") ? group.name : rt.meta?.poolName,
@@ -1187,6 +1271,14 @@ export class Fleet {
       lastError: rt.lastError,
       log: rt.log,
       logTotal: rt.logTotal,
+    };
+  }
+
+  #packageProvenance(path: string): { packageVersion?: string; packageSource?: string } {
+    const pkg = this.#packages.find((item) => item.path === path);
+    return {
+      packageVersion: pkg?.name.match(/-(\d+\.\d+\.\d+)\.(?:tar\.gz|zip)$/)?.[1],
+      packageSource: pkg?.source ?? "GitHub 官方",
     };
   }
 

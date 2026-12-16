@@ -18,11 +18,17 @@ export function runnerGroupName(value: string): string {
 }
 
 export function parseRunnerTarget(value: string): RunnerTarget {
+  const input = value.trim();
+  const bare = /^github\.com\//i.test(input)
+    ? `https://${input}`
+    : /^[\w.-]+(?:\/[\w.-]+)?$/.test(input)
+      ? `https://github.com/${input}`
+      : input;
   let url: URL;
   try {
-    url = new URL(value.trim());
+    url = new URL(bare);
   } catch {
-    throw new Error("请输入完整的 GitHub 组织或仓库地址");
+    throw new Error("请输入组织或仓库地址，可填写名称或完整 GitHub 地址");
   }
   const parts = url.pathname.replace(/\/$/, "").split("/").slice(1);
   if (
@@ -30,7 +36,7 @@ export function parseRunnerTarget(value: string): RunnerTarget {
     parts.length < 1 || parts.length > 2 ||
     parts.some((part) => !/^[\w.-]+$/.test(part) || part === "." || part === "..")
   ) {
-    throw new Error("仅支持 https://github.com/组织 或 https://github.com/所有者/仓库");
+    throw new Error("仅支持 GitHub 组织/仓库名称、组织地址 https://github.com/组织 或仓库地址 https://github.com/所有者/仓库");
   }
   const name = parts.join("/");
   const organization = parts.length === 1;

@@ -9,6 +9,9 @@ import { isOrganizationUrl, parseRunnerTarget } from "./github-target.ts";
 import { groupAccess, groupSettingsUrl, validateGroupChoice } from "./runner-groups.ts";
 import type { GroupChoice, GroupSelection, RegistrationGroup } from "./types.ts";
 import { ARCH, defaultLabels, PLATFORM } from "./platform.ts";
+import { recommendedRunnerTarget } from "./runner-package.ts";
+import type { RunnerPackageTarget } from "./runner-package.ts";
+import { parseRunnerPackageUrl } from "./download-source.ts";
 
 const NAME_RE = /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/;
 const PLATFORM_NAMES: Record<string, string> = {
@@ -42,8 +45,10 @@ Usage:
 Commands:
   (no command)                 Interactive setup/menu
   register                     Register one or more runners interactively
+  packages [--json]            List cached Runner packages and sources
+  packages delete-source <id> [--yes] Delete all packages from one source
   group <name|id>              Move an organization runner to an existing or new group
-  list [--json]                List discovered runners
+  list [--json]                List runner/package versions and package source
   start <name|id>              Start a runner
   stop <name|id>               Stop a runner
   remove <name|id>             Unregister a runner from GitHub
@@ -139,6 +144,9 @@ function printSnapshot(snapshot: ReturnType<Fleet["snapshot"]>, json: boolean): 
     console.log(JSON.stringify(snapshot.instances.map((item) => ({
       id: item.id,
       name: item.name,
+      runnerVersion: item.runnerVersion ?? null,
+      packageVersion: item.packageVersion ?? null,
+      packageSource: item.packageSource ?? "来源未知",
       dir: item.dir,
       target: item.orgUrl,
       group: isOrganizationUrl(item.orgUrl) ? item.runnerGroup ?? null : null,
@@ -157,10 +165,10 @@ function printSnapshot(snapshot: ReturnType<Fleet["snapshot"]>, json: boolean): 
     console.log("没有发现 runner。运行 `gh-runner register` 开始配置。 ");
     return;
   }
-  console.log("NAME\tSTATUS\tAUTO-START\tID\tDIRECTORY\tGROUP");
+  console.log("NAME\tRUNNER VERSION\tPACKAGE VERSION\tSOURCE\tSTATUS\tAUTO-START\tID\tDIRECTORY\tGROUP");
   for (const item of snapshot.instances) {
     const group = isOrganizationUrl(item.orgUrl) ? item.runnerGroup : null;
-    console.log(`${item.name}\t${item.processState}${item.currentJob ? ` (${item.currentJob.job})` : ""}\t${item.autoStart ? "yes" : "no"}\t${item.id}\t${item.dir}\t${group || "-"}`);
+    console.log(`${item.name}\t${item.runnerVersion ?? "unknown"}\t${item.packageVersion ?? "unknown"}\t${item.packageSource ?? "unknown"}\t${item.processState}${item.currentJob ? ` (${item.currentJob.job})` : ""}\t${item.autoStart ? "yes" : "no"}\t${item.id}\t${item.dir}\t${group || "-"}`);
   }
 }
 
@@ -170,28 +178,30 @@ function findRunner(fleet: Fleet, selector: string) {
   return matches[0]!;
 }
 
-async function registerInteractive(fleet: Fleet): Promise<void> {
-  const targetUrl = await ask("GitHub 组织或仓库 URL（例如 https://github.com/acme）");
-  const target = parseRunnerTarget(targetUrl);
-  const countRaw = await ask("要配置几个 runner（1–10）", "1");
-  const count = Number(countRaw);
-  if (!Number.isInteger(count) || count < 1 || count > 10) throw new Error("runner 数量必须为 1–10");
-  const defaultRoot = join(homedir(), "actions-runners");
-  const root = resolve(await ask("runner 根目录", defaultRoot));
-  const base = await ask("runner 名称前缀", hostname().replace(/[^a-zA-Z0-9_-]/g, "-") || "runner");
-  const runners = [];
-  for (let index = 0; index < count; index++) {
-    const suggested = count === 1 ? base : `${base}-${String(index + 1).padStart(2, "0")}`;
-    const name = await ask(`第 ${index + 1} 个 runner 名称`, suggested);
-    if (!NAME_RE.test(name)) throw new Error(`runner 名称不合法：${name}`);
-    const dir = resolve(await ask(`${name} 安装目录`, join(root, name)));
-    const workFolder = resolve(await ask(`${name} Work 目录`, join(root, `${name}-work`)));
-    const labels = await ask(`${name} labels`, defaultLabels());
-    runners.push({ name, dir, workFolder, labels });
+function printPackages(fleet: Fleet, json: boolean): void {
+  const packages = fleet.snapshot().packages;
+  if (json) {
+    console.log(JSON.stringify(packages.map((pkg) => ({
+      name: pkg.name,
+      version: /-(\d+\.\d+\.\d+)\.(?:tar\.gz|zip)$/.exec(pkg.name)?.[1] ?? null,
+      source: pkg.source ?? "来源未知",
+      sourceId: pkg.sourceId ?? null,
+      compatible: pkg.compatible,
+      path: pkg.path,
+    })), null, 2));
+    return;
   }
+  if (!packages.length) { console.log("没有缓存的 Runner 安装包。"); return; }
+  console.log("VERSION\tSOURCE\tSOURCE ID\tCOMPATIBLE\tPACKAGE");
+  for (const pkg of packages) {
+    const version = /-(\d+\.\d+\.\d+)\.(?:tar\.gz|zip)$/.exec(pkg.name)?.[1] ?? "unknown";
+    console.log(`${version}\t${pkg.source ?? "来源未知"}\t${pkg.sourceId ?? "unknown"}\t${pkg.compatible ? "yes" : "no"}\t${pkg.name}`);
+  }
+}
 
-  console.log(`\n[1/3] 下载 ${formatHostPlatform()} Runner 安装包`);
-  const done = fleet.downloadLatest();
+async function downloadPackageForCli(fleet: Fleet, packageUrl: string, target: RunnerPackageTarget): Promise<string> {
+  console.log(`\n[1/3] 下载 Runner 安装包（${target}）`);
+  const done = fleet.downloadLatest("", { target, version: "latest" }, packageUrl);
   let lastProgress = "";
   let lastNonTtyProgress = "";
   const stop = fleet.onSnapshot((snapshot) => {
@@ -210,17 +220,65 @@ async function registerInteractive(fleet: Fleet): Promise<void> {
       }
     }
   });
-  try {
-    await done;
-  } finally {
+  try { await done; }
+  finally {
     stop();
     if (stdout.isTTY && lastProgress) stdout.write("\r\x1b[2K");
   }
-  const downloadState = fleet.snapshot().download;
-  if (downloadState?.status !== "ok") throw new Error(downloadState?.message || "官方 Runner 包下载失败");
-  const packagePath = fleet.snapshot().packages.find((item) => item.compatible)?.path;
-  if (!packagePath) throw new Error("官方 Runner 包下载失败或没有生成可用包");
-  console.log(`  ✓ 安装包就绪：${packagePath.split(/[\\/]/).pop()}`);
+  const state = fleet.snapshot().download;
+  if (state?.status !== "ok" || !state.packagePath) throw new Error(state?.message || "Runner 包下载失败");
+  return state.packagePath;
+}
+
+function describePackage(pkg: { name: string; source?: string }): string {
+  const version = /-(\d+\.\d+\.\d+)\.(?:tar\.gz|zip)$/.exec(pkg.name)?.[1] ?? "未知版本";
+  return `v${version} · ${pkg.source ?? "来源未知"} · ${pkg.name}`;
+}
+
+async function registerInteractive(fleet: Fleet): Promise<void> {
+  const targetUrl = await ask("GitHub 组织或仓库名称/地址（例如 jixoai 或 jixoai/gh-runner）");
+  const target = parseRunnerTarget(targetUrl);
+  const countRaw = await ask("要配置几个 runner（1–10）", "1");
+  const count = Number(countRaw);
+  if (!Number.isInteger(count) || count < 1 || count > 10) throw new Error("runner 数量必须为 1–10");
+  const defaultRoot = join(homedir(), "actions-runners");
+  const root = resolve(await ask("runner 根目录", defaultRoot));
+  const base = await ask("runner 名称前缀", hostname().replace(/[^a-zA-Z0-9_-]/g, "-") || "runner");
+  const runners = [];
+  for (let index = 0; index < count; index++) {
+    const suggested = count === 1 ? base : `${base}-${String(index + 1).padStart(2, "0")}`;
+    const name = await ask(`第 ${index + 1} 个 runner 名称`, suggested);
+    if (!NAME_RE.test(name)) throw new Error(`runner 名称不合法：${name}`);
+    const dir = resolve(await ask(`${name} 安装目录`, join(root, name)));
+    const workFolder = resolve(await ask(`${name} Work 目录`, join(root, `${name}-work`)));
+    const labels = await ask(`${name} labels`, defaultLabels());
+    runners.push({ name, dir, workFolder, labels });
+  }
+
+  const compatiblePackages = fleet.snapshot().packages.filter((pkg) => pkg.compatible);
+  let packagePath = "";
+  if (compatiblePackages.length > 0) {
+    console.log("\n本机已有 Runner 安装包");
+    compatiblePackages.forEach((pkg, index) => console.log(`  ${index + 1}) ${describePackage(pkg)}`));
+    const answer = await ask("选择包编号，或输入 d 下载新包", compatiblePackages.length === 1 ? "1" : undefined);
+    if (/^\d+$/.test(answer) && compatiblePackages[Number(answer) - 1]) packagePath = compatiblePackages[Number(answer) - 1]!.path;
+    else if (answer.toLowerCase() !== "d") throw new Error("请选择列表中的编号，或输入 d 下载新包");
+  }
+  if (!packagePath) {
+    const source = await ask("下载来源：1) GitHub 官方最新版  2) 输入 Runner 包链接", "1");
+    let packageUrl = "";
+    let target = recommendedRunnerTarget(PLATFORM, ARCH);
+    if (source === "2") {
+      packageUrl = (await ask("Runner 包 HTTPS 链接")).trim();
+      const direct = parseRunnerPackageUrl(packageUrl);
+      if (target && direct.target !== target) throw new Error(`链接对应 ${direct.target}，与本机 ${target} 不匹配`);
+      target = direct.target;
+    } else if (source !== "1") throw new Error("请选择 1 或 2");
+    if (!target) throw new Error("当前系统没有受支持的 Runner 平台，请提供受支持平台的包链接");
+    packagePath = await downloadPackageForCli(fleet, packageUrl, target);
+  }
+  const selectedPackage = fleet.snapshot().packages.find((pkg) => pkg.path === packagePath);
+  console.log(`  ✓ 安装包已选：${selectedPackage ? describePackage(selectedPackage) : packagePath.split(/[\\/]/).pop()}`);
 
   const method = (await ask("授权方式：1) 手机/浏览器 GitHub 授权  2) 输入 runner 注册 Token", "1")) === "2" ? "token" : "github";
   let group: RegistrationGroup | undefined;
@@ -406,6 +464,22 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
   try {
     if (!command) return await interactiveMenu(fleet);
     if (command === "register") return await registerInteractive(fleet);
+    if (command === "packages") {
+      if (rest[0] !== "delete-source") return printPackages(fleet, rest.includes("--json"));
+      const sourceId = rest[1];
+      if (!sourceId) throw new Error("用法：gh-runner packages delete-source <sourceId>");
+      const sourcePackages = fleet.snapshot().packages.filter((pkg) => pkg.sourceId === sourceId);
+      if (!sourcePackages.length) throw new Error(`找不到安装包来源：${sourceId}`);
+      const source = sourcePackages[0]!.source ?? "来源未知";
+      console.log(`将移除 ${sourcePackages.length} 个包记录：${source} · ${sourceId}`);
+      console.log(sourceId === "local-import" ? "本地文件会保留，仅从 Runner 包清单中移除。" : "这些缓存安装包文件会被删除，已解包的 Runner 实例不会受影响。");
+      if (!rest.includes("--yes") && (await ask("输入 yes 确认删除，其他输入取消", "no")).toLowerCase() !== "yes") return console.log("已取消。");
+      const result = await fleet.deletePackageSource(sourceId);
+      console.log(result.imports
+        ? `已从清单移除 ${result.imports} 个本地导入包记录，原文件未删除。`
+        : `已删除 ${result.packages} 个 Runner 安装包。`);
+      return;
+    }
     if (command === "group") {
       if (!rest[0]) throw new Error("用法：gh-runner group <name|id>");
       return await moveRunner(fleet, rest[0]);

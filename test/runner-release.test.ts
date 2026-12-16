@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fetchLatestReleaseInfo, fetchReleaseInfo, releaseChecksum } from "../src/runner-release.ts";
+import { fetchGitHubReleaseAsset, fetchLatestReleaseInfo, fetchReleaseInfo, releaseChecksum } from "../src/runner-release.ts";
 import { assetNameFor } from "../src/platform.ts";
 
 const asset = assetNameFor("2.340.0");
@@ -113,5 +113,27 @@ describe("官方 runner release 探测", () => {
     expect(releaseChecksum(`wrong-${asset} ${sha}`, asset)).toBeUndefined();
     expect(releaseChecksum(`${asset} ${sha}0`, asset)).toBeUndefined();
     expect(releaseChecksum(`${asset}.other ${sha}`, asset)).toBeUndefined();
+  });
+});
+
+describe("第三方 GitHub Runner release", () => {
+  it("读取 URL 所属仓库的指定附件与 SHA-256", async () => {
+    const name = "actions-runner-linux-arm64-2.339.0.tar.gz";
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      tag_name: "v2.339.0",
+      assets: [{ name, size: 456, browser_download_url: `https://github.com/canonical/github-actions-runner/releases/download/v2.339.0/${name}`, digest: `sha256:${sha}` }],
+    }));
+    const info = await fetchGitHubReleaseAsset({ owner: "canonical", repo: "github-actions-runner", tag: "v2.339.0" }, "linux-arm64", "2.339.0", undefined, request);
+    expect(info).toMatchObject({ version: "2.339.0", assetName: name, sha256: sha, sizeBytes: 456, metadataSource: expect.stringContaining("canonical/github-actions-runner") });
+    expect(request.mock.calls[0]?.[0]).toBe("https://api.github.com/repos/canonical/github-actions-runner/releases/tags/v2.339.0");
+  });
+
+  it("拒绝 API 返回的跨仓库附件或错误版本", async () => {
+    const name = "actions-runner-linux-arm64-2.339.0.tar.gz";
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      tag_name: "v2.339.0",
+      assets: [{ name, size: 456, browser_download_url: `https://github.com/other/repo/releases/download/v2.339.0/${name}` }],
+    }));
+    await expect(fetchGitHubReleaseAsset({ owner: "canonical", repo: "github-actions-runner", tag: "v2.339.0" }, "linux-arm64", "2.339.0", undefined, request)).rejects.toThrow("不安全");
   });
 });

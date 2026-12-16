@@ -142,6 +142,12 @@ export function InstanceCard({
         #{inst.agentId ?? "—"} · {canGroup && inst.runnerGroup && <span title="本地记录，外部变更以 GitHub 为准">{inst.runnerGroup} · </span>}{inst.dir}
       </div>
 
+      <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+        <span>{inst.runnerVersion ? `运行中 v${inst.runnerVersion}` : inst.packageVersion ? `安装包 v${inst.packageVersion}` : "Runner 版本未知"}</span>
+        <span aria-hidden="true">·</span>
+        <span>{inst.packageSource ?? "来源未知"}</span>
+      </div>
+
       <div className="flex flex-wrap items-center gap-2" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
         <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={!inst.workFolder} onClick={() => store.send({ type: "open-work-dir", id: inst.id })}>
           <FolderOpen className="size-3.5" />打开工作目录

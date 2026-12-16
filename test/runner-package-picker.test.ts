@@ -30,6 +30,19 @@ describe("安装包来源界面", () => {
     expect(html).not.toContain("下载并使用");
   });
 
+  it("有多个版本和来源时要求明确选择，并展示每个包的来源", () => {
+    const other: PackageInfo = { ...local, path: "/packages/canonical/actions-runner-osx-arm64-2.338.2.tar.gz", name: "actions-runner-osx-arm64-2.338.2.tar.gz", source: "GitHub Release · canonical/github-actions-runner", sourceId: "github-release-canonical" };
+    const official = { ...local, source: "GitHub 官方", sourceId: "official" };
+    const html = render({ packages: [official, other] });
+    expect(html).toContain("选择已有安装包");
+    expect(html).toContain("选择适配当前设备的安装包");
+    expect(html).toContain("管理安装包来源");
+    expect(html).toContain("删除来源");
+    expect(html).toContain("GitHub Release · canonical/github-actions-runner · 1 个包");
+    expect(render({ packages: [official, other], value: official.path })).toContain("GitHub 官方");
+    expect(render({ packages: [official, other], value: other.path })).toContain("GitHub Release · canonical/github-actions-runner");
+  });
+
   it.each(["running", "paused", "cancelling"] as const)("%s 状态保留进度和控制，不显示重复下载按钮", (status) => {
     const html = render({ packages: [local], value: local.path, download: { status, pct: 37, message: "原始下载状态", network: "HTTP 127.0.0.1:7890" } });
     expect(html).toContain("37%");

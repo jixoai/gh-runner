@@ -14,7 +14,11 @@ Linux 上运行 `gh-runner` 默认进入交互菜单，不加载桌面 GUI；mac
 npx @jixoai/gh-runner                 # Linux 默认交互菜单
 npx @jixoai/gh-runner register        # macOS / Windows 显式启动注册 CLI
 gh-runner register                    # 交互式批量注册（1–10 个）
-gh-runner list                        # 列出实例、状态、自启动、目录和本地记录的分组
+gh-runner packages                    # 查看已缓存的版本、来源和来源 ID
+gh-runner packages --json             # 输出缓存包清单，便于脚本消费
+gh-runner packages delete-source <id> # 确认后删除某个来源的所有缓存包
+gh-runner packages delete-source <id> --yes # 脚本中跳过确认提示
+gh-runner list                        # 列出实例、运行/安装包版本、来源、状态和目录
 gh-runner group <名称或ID>            # 切换组织 Runner 的分组，可新建分组
 gh-runner list --json                 # JSON 输出，便于脚本消费
 gh-runner start <名称或ID>
@@ -47,17 +51,17 @@ npx @jixoai/gh-runner          # 或：pnpm dlx @jixoai/gh-runner / npm i -g @ji
 
 添加 runner 时，「Runner 安装包」分为「在线下载」和「本地安装包」两条路径。
 已有适配包时默认复用，不必重复下载；没有包时默认推荐当前系统与 CPU 架构的最新稳定版，点击「下载并使用」即可。
-「下载选项」默认收起，需要时可调整平台、指定版本（如 `2.338.2` 或 `v2.338.2`）或设置自定义加速源。
+「下载选项」默认收起，需要时可调整平台、指定版本（如 `2.338.2` 或 `v2.338.2`）、自定义加速源，或粘贴 Runner 包下载链接，例如 `https://github.com/canonical/github-actions-runner/releases/download/v2.339.0/actions-runner-linux-arm64-2.339.0.tar.gz`。
 手动平台支持 macOS（Apple 芯片 / Intel）、Windows（x64 / ARM64）、Linux（x64 / ARM64 / ARM 32 位）。
-版本或平台没有对应官方资产时明确报错，不会静默改成其他包。
+选择官方来源时，若所选版本或平台没有对应资产会明确报错，不会静默改成其他包。
 适配本机的包下载完成后自动选中，供本批所有 runner 共用；其他平台的包可下载留存，但不能在本机注册。
-指定版本只决定初始安装包，不会禁用 runner 自身的自动更新。已有包可在「本地安装包」中选择或从电脑导入。
+指定版本只决定初始安装包，不会禁用 runner 自身的自动更新。GitHub Release 附件链接会读取该 Release 的资产信息；其他 HTTPS 直链按文件名识别平台和版本。已有包按版本和来源分别保留，可在「本地安装包」中选择，也可删除选中来源的全部缓存包；本地导入包可从清单移除，原文件会保留。CLI 可用 `gh-runner packages` 查看来源 ID，再用 `gh-runner packages delete-source <id>` 删除该来源。
 切换到在线下载或修改下载选项后，需下载就绪才能继续注册，不会悄悄使用此前的旧包。
 
 查询最新版、下载包以及 GitHub 资产重定向共用同一套代理设置，不需要额外开启 Node 的代理参数。
 匿名 GitHub API 额度耗尽（403 / 429）或 API 暂不可用时，自动从 GitHub 官方发布页解析版本，
 不要求添加 PAT、不更改代理或自动改成直连。分发包下载阶段的 403 会单独提示，不能与 API 限流混为一谈。
-有官方 SHA-256 时会校验下载内容，校验不通过拒绝使用；相同版本的缓存经校验后直接复用，避免重复下载。
+有 SHA-256 时会校验下载内容，校验不通过拒绝使用；官方缓存有校验值时会复用。同名版本来自不同下载源时会分别保存，避免相互覆盖。历史缓存默认标记为 GitHub 官方，无法从包本身恢复第三方来源。
 每次开始下载时重新读取，优先级为：`GH_RUNNER_PROXY` → 环境变量 → macOS / Windows 系统静态代理 → 直连。
 下载进度下会显示连接方式和代理主机/端口，不显示代理用户名或密码。
 

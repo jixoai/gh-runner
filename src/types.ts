@@ -44,6 +44,12 @@ export interface InstanceView {
   dir: string;
   /** .runner 里的 agentName；未注册时取目录名。 */
   name: string;
+  /** Runner binary version detected from the installed runtime. */
+  runnerVersion?: string;
+  /** Version of the original package when runtime logs have not reported a version. */
+  packageVersion?: string;
+  /** Provenance of the package selected when this runner was installed. */
+  packageSource?: string;
   agentId: number | null;
   orgUrl: string | null;
   runnerGroup?: string;
@@ -73,6 +79,10 @@ export interface FleetTask {
 export interface PackageInfo {
   path: string;
   name: string;
+  /** 下载来源或“本地导入”；旧缓存可能标记为未知。 */
+  source?: string;
+  /** Stable source group identifier used to remove cached packages from one source. */
+  sourceId?: string;
   sizeBytes: number;
   mtimeMs: number;
   /** 是否匹配当前平台架构。 */
@@ -97,6 +107,9 @@ export interface ReleaseInfo {
   sizeBytes: number;
   sha256?: string;
   metadataSource?: string;
+  /** 缓存来源的稳定 key，仅用于避免不同来源的同名版本互相覆盖。 */
+  sourceKey?: string;
+  sourceLabel?: string;
 }
 
 export interface RunnerGroup {
@@ -224,7 +237,8 @@ export type UiCommand =
   | ({ type: "runner-operation" } & RunnerOperationRequest)
   | { type: "open-url"; url: string }
   | { type: "write-clipboard"; requestId: string; text: string }
-  | { type: "download-latest"; sourceTemplate?: string; selection?: RunnerPackageSelection }
+  | { type: "download-latest"; sourceTemplate?: string; packageUrl?: string; selection?: RunnerPackageSelection }
+  | { type: "delete-package-source"; sourceId: string }
   | { type: "pause-download" }
   | { type: "resume-download" }
   | { type: "cancel-download" }
@@ -259,6 +273,8 @@ export interface InstanceConfig {
   id: string;
   dir: string;
   autoStart: boolean;
+  packageVersion?: string;
+  packageSource?: string;
   group?: { agentId: number; targetUrl: string; name: string };
   unregistered?: { name: string; targetUrl: string; workFolder: string };
 }

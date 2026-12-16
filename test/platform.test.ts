@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assetNameFor, packageCompatible, osSegment, archSegment, basenameOf, defaultLabels, isAbsolutePath } from "../src/platform.ts";
-import { listPackages } from "../src/packages.ts";
+import { downloadPackage, listPackages } from "../src/packages.ts";
 
 const isolated = vi.hoisted(() => ({ root: "" }));
 vi.mock("../src/config.ts", async (original) => ({
@@ -61,6 +61,7 @@ describe("listPackages", () => {
     const packages = await listPackages([local, arm]);
     expect(packages).toHaveLength(local === arm ? 1 : 2);
     expect(packages.find((pkg) => pkg.path === local)?.compatible).toBe(true);
+    expect(packages.find((pkg) => pkg.path === local)?.sourceId).toBe("official");
     expect(packages.find((pkg) => pkg.path === arm)?.compatible).toBe(packageCompatible(basenameOf(arm)));
   });
 
@@ -68,5 +69,23 @@ describe("listPackages", () => {
     // 空目录场景：只有导入路径（不存在的路径被过滤）
     const out = await listPackages(["/nonexistent/pkg.tar.gz"]);
     expect(out).toHaveLength(0);
+  });
+
+  it("保留同名 Runner 包的多个下载来源，并为历史缓存默认标记官方来源", async () => {
+    const name = assetNameFor("2.339.0");
+    const base = { tag: "v2.339.0", version: "2.339.0", assetName: name, url: "https://download.example/runner", sizeBytes: 7 };
+    const request = async () => new Response("archive");
+    const officialPath = await downloadPackage({ ...base, sourceKey: "official-runner-1234567890", sourceLabel: "GitHub 官方" }, () => {}, undefined, undefined, request);
+    const thirdPartyPath = await downloadPackage({ ...base, sourceKey: "release-canonical-1234567890", sourceLabel: "GitHub Release · canonical/github-actions-runner" }, () => {}, undefined, undefined, request);
+    expect(thirdPartyPath).not.toBe(officialPath);
+    const packages = await listPackages([]);
+    expect(packages.filter((pkg) => pkg.name === name).map((pkg) => pkg.source).sort()).toEqual([
+      "GitHub Release · canonical/github-actions-runner",
+      "GitHub 官方",
+    ]);
+
+    const oldCache = join(isolated.root, "packages", assetNameFor("2.338.0"));
+    await writeFile(oldCache, "legacy");
+    expect((await listPackages([])).find((pkg) => pkg.path === oldCache)).toMatchObject({ source: "GitHub 官方", sourceId: "official" });
   });
 });

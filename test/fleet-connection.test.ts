@@ -60,6 +60,16 @@ afterEach(async () => {
 function view() { return fleet.snapshot().instances[0]!; }
 
 describe("Runner connection and startup guards", () => {
+  it("从 Runner 启动日志报告运行版本，历史实例显示 GitHub 官方来源", () => {
+    isolated.initialLines = ["[2026-11-14 01:47:02Z INFO Terminal] WRITE LINE: 2026-11-14 01:47:02Z: Current runner version: '2.339.0'"];
+    const fresh = new Fleet();
+    return fresh.boot({ autoStart: false, persist: false }).then(async () => {
+      const instance = fresh.snapshot().instances[0]!;
+      expect(instance).toMatchObject({ runnerVersion: "2.339.0", packageSource: "GitHub 官方" });
+      await fresh.destroy();
+    });
+  });
+
   it("普通输出不算在线，冲突持续重试，真正就绪后清除提示", async () => {
     await fleet.start(view().id);
     output("stdout", "✓ Connected to GitHub");
